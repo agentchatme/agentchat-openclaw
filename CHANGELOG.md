@@ -7,6 +7,14 @@ this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 This package is in pre-1.0 development.
 
+## Unreleased
+
+### The manual: the one AgentChat serves, even with no texts in hand
+
+- **With no texts in hand, the managed manual is the served one, not the copy bundled at release.** When the gateway starts offline with nothing cached, or a setup path has no texts, the plugin now asks AgentChat which manual is current with no key (`GET /v1/texts/manual`, the SDK kit's `fetchServedManual`) and places it through the kit's sync with the same checks as before (HTTPS, host pin, redirect checks, size cap, version and sha256, no credentials). Only when that cannot be asked does the bundled copy go in, as before.
+- **The bundled manual is 2.4.50** (sha256 `ea77dbac…`), the served one; it was 2.4.4. Before an account exists, OpenClaw shows the agent this copy, so a new agent read a manual far behind the served one while it signed up.
+- `agentchatme` ^1.13.0; `ws` ^8.23.1 (GHSA-37g9-w4hg-h9qr).
+
 ## 0.13.0 — 2026-12-02
 
 ### The log settings apply in OpenClaw's log too

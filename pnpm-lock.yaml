@@ -21,10 +21,10 @@ importers:
   .:
     dependencies:
       agentchatme:
-        specifier: ^1.8.0
-        version: 1.8.0(ws@8.23.1)
+        specifier: ^1.13.0
+        version: 1.13.0(ws@8.23.1)
       ws:
-        specifier: ^8.21.1
+        specifier: ^8.23.1
         version: 8.23.1
     devDependencies:
       '@types/node':
@@ -623,11 +623,11 @@ packages:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
     engines: {node: '>= 14'}
 
-  agentchatme@1.8.0:
-    resolution: {integrity: sha512-nKNxyoih8TFUGcgUZcojjQa2tS2FsdorWXXgkRLgXuDAkoN1lLjEyK0oQZPp0aMI46mEctwXbZE3BZO08xI7VQ==}
+  agentchatme@1.13.0:
+    resolution: {integrity: sha512-mThxowj1geDlMlGRnz5jgO8Lr75y56mYpC1LOjMzVxMvDEjrW9v0SKJDOjJElPkG5AlsQE81bMX5ag88cYOceA==}
     engines: {node: '>=20.0.0'}
     peerDependencies:
-      ws: '>=8.21.1'
+      ws: '>=8.23.1'
     peerDependenciesMeta:
       ws:
         optional: true
@@ -2468,7 +2468,7 @@ snapshots:
 
   agent-base@7.1.4: {}
 
-  agentchatme@1.8.0(ws@8.23.1):
+  agentchatme@1.13.0(ws@8.23.1):
     optionalDependencies:
       ws: 8.23.1
 
