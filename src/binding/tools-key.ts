@@ -101,6 +101,31 @@ export function registerToolsKeyMethod(api: Pick<OpenClawPluginApi, 'registerGat
   )
 }
 
+/** Why a gateway does not know this plugin's question: it runs an earlier release of the plugin, or has not loaded it. */
+export const UNKNOWN_QUESTION = "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)"
+
+/**
+ * Whether the gateway asked for `operator.admin`. `agentchat.toolsKey` needs
+ * `operator.read` only, so a gateway that asks for admin does not know the
+ * method: OpenClaw checks scopes before it looks for the handler, and asks a
+ * method it does not know for `operator.admin` (2026.12.1
+ * `src/gateway/method-scopes.ts`, `resolveScopedMethod(method) ??
+ * 'operator.admin'`: FORBIDDEN with `details.missingScope`; 2026.6.10 the
+ * same with `resolveRequiredOperatorScopeForMethod`: INVALID_REQUEST, the
+ * message only), so a caller without admin never hears "unknown method".
+ * Seen in the lab (2026-12-02) while a gateway still ran 0.12.2 after
+ * `plugins install --force` of 0.13.0 from the agent's own turn. Safe to read
+ * so only because the command's connection has just been answered
+ * `config.get` (`operator.read`) in `cliHost.gatewayToolsKey`; and for this
+ * method only: one that does need admin (`agentchat.release`) means a device
+ * to approve.
+ */
+export function asksForAdmin(err: unknown): boolean {
+  const details = ((err ?? {}) as { details?: { missingScope?: unknown } }).details
+  if (details?.missingScope === 'operator.admin') return true
+  return /\bmissing scope:\s*operator\.admin\b/i.test(err instanceof Error ? err.message : String(err))
+}
+
 /**
  * Why a gateway call from the command got no answer, in this plugin's words.
  * OpenClaw's own text can carry a pairing request id and is never shown.
@@ -111,7 +136,7 @@ export function gatewayFailure(err: unknown): { readonly reason: string; readonl
   if (fields.name === 'GatewayCredentialsRequiredError' || /requires credentials/i.test(text)) {
     return { reason: 'this command has no way in: no gateway token or password is configured, and this device is not paired', retry: 'never' }
   }
-  if (/unknown method/i.test(text)) return { reason: "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)", retry: 'brief' }
+  if (/unknown method/i.test(text)) return { reason: UNKNOWN_QUESTION, retry: 'brief' }
   if (/pairing|scope|not paired/i.test(text)) return { reason: 'it did not let this command ask (device pairing)', retry: 'never' }
   if (/unauthori[sz]ed|forbidden|auth|token|password/i.test(text)) return { reason: "it refused this command's gateway credentials", retry: 'never' }
   if (/time(d)? ?out/i.test(text)) return { reason: 'it did not answer in time', retry: 'restart' }
@@ -138,6 +163,7 @@ export async function askGatewayToolsKey(): Promise<GatewayToolsKey> {
     const key = result.key
     return { answered: true, key: typeof key === 'string' && /^[0-9a-f]{16}$/.test(key) ? key : null }
   } catch (err) {
+    if (asksForAdmin(err)) return { answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' }
     return { answered: false, ...gatewayFailure(err) }
   }
 }

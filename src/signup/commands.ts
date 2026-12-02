@@ -927,10 +927,16 @@ async function nextAfterPlacement(
   // Waited on the clock, each poll's own time included: while it answers without the key or does not know the question yet,
   // briefly; while it does not answer at all or not in time (restarting), up to a minute; a refusal or another config file
   // says the same again, so not at all.
+  // The short window counts from the first answer that opens it: a gateway back from restarting itself that has not loaded
+  // its plugins yet still gets its few seconds.
   const started = nowOf(host)
+  let shortSince: number | null = null
   while (awaitPickup && !(gateway.answered && gateway.key === expected)) {
-    const waited = nowOf(host) - started
-    const window = gateway.answered || gateway.retry === 'brief' ? FIRST_KEY_PICKUP_MS : gateway.retry === 'restart' ? GATEWAY_RESTART_WAIT_MS : 0
+    const now = nowOf(host)
+    const short = gateway.answered || gateway.retry === 'brief'
+    if (short) shortSince ??= now
+    const waited = short ? now - (shortSince ?? now) : now - started
+    const window = short ? FIRST_KEY_PICKUP_MS : !gateway.answered && gateway.retry === 'restart' ? GATEWAY_RESTART_WAIT_MS : 0
     if (waited >= window) break
     await sleep(PICKUP_POLL_MS)
     gateway = await host.gatewayToolsKey(expected)
@@ -945,6 +951,8 @@ async function nextAfterPlacement(
       (gateway.answered && (gateway.key !== null || gateway.configApplied === true)) || reloadMode === 'off'
     if (!settled && (gateway.answered || gateway.retry !== 'never')) return mayTakeUpStep()
   }
+  // Not the earlier-release step here: without the wait (a key change, or a gateway that does not run this config) the
+  // restart is needed for the key anyway, and it loads the installed release too.
   return restartStep({ openclawVersion, ...(gateway.answered ? {} : { unsure: gateway.reason }) })
 }
 
@@ -1055,7 +1063,9 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   if (gateway !== null) {
     lines.push(
       !gateway.answered
-        ? `– gateway: no answer (${gateway.reason}), so whether its hosted tools have this key cannot be told`
+        ? gateway.retry === 'brief'
+          ? "– gateway: running, but it does not know this plugin's question yet (an earlier release of the AgentChat plugin, or not loaded yet), so whether its hosted tools have this key cannot be told"
+          : `– gateway: no answer (${gateway.reason}), so whether its hosted tools have this key cannot be told`
         : toolsHaveKey
           ? '✓ gateway: running, and its hosted tools have this key'
           : `✗ gateway: running, but its hosted tools ${gateway.key === null ? 'have no AgentChat key' : 'have another key'} (it read .env before this key was placed)`,
@@ -1075,7 +1085,14 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   // (A disabled entry is a ✗ placement check, handled above.)
   else if (toolsEntry === 'user_managed') next = handWrittenToolsStep()
   else if (gateway === null || toolsHaveKey) next = NOTHING_LEFT
-  else next = restartStep({ openclawVersion: await host.openclawVersion?.(), ...(gateway.answered ? {} : { unsure: gateway.reason }) })
+  else {
+    const openclawVersion = await host.openclawVersion?.()
+    next = gateway.answered
+      ? restartStep({ openclawVersion })
+      : gateway.retry === 'brief'
+        ? restartStep({ openclawVersion, earlierRelease: true })
+        : restartStep({ openclawVersion, unsure: gateway.reason })
+  }
   return report(exit, lines, next)
 }
 

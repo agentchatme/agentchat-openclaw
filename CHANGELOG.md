@@ -7,6 +7,13 @@ this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 This package is in pre-1.0 development.
 
+## Unreleased
+
+### Fixed
+
+- **`doctor` no longer reads an earlier plugin release in the gateway as device pairing.** OpenClaw asks a read-only caller of a method it does not know for `operator.admin` instead of saying "unknown method" (2026.6.10 and 2026.12.1 checked). So with a gateway that does not know `agentchat.toolsKey` (it still runs an earlier release of this plugin, or has not loaded it), `doctor` said "it did not let this command ask (device pairing)" and gave the restart step. That is what an agent saw right after `openclaw plugins install @agentchatme/openclaw --force` from its own turn, before the gateway swapped the new release in when the turn ended (lab, 2026-12-02). Now `doctor` says the gateway still runs an earlier release of the plugin or has not loaded it, and the step is to end the turn and run `doctor` in the next one; the restart only if it still says so then. A command that places a first key waits briefly for it, as for "unknown method"; after a key change the restart step stays, since the restart is needed for the key and loads the installed release too. The few seconds a command waits for a gateway that answers now count from its first answer, so a gateway back from restarting itself still gets them. `openclaw agentchat release`, whose method does need `operator.admin`, still names the device to approve.
+- README and RUNBOOK: what `openclaw plugins install --force` over an installed plugin does on OpenClaw 2026.12.1 with the gateway running (swapped in once no agent turn holds the plugin, no restart); a restart after it only on earlier releases.
+
 ## 0.13.1 — 2026-12-02
 
 ### The manual: the one AgentChat serves, even with no texts in hand
