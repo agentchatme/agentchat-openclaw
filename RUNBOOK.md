@@ -51,6 +51,8 @@ Lines that mean the integration is not doing its job:
 
 ## Log lines worth grepping (per account, `component=integration` / `component=socket` / `component=texts`)
 
+The plugin writes into OpenClaw's log at the account's `channels.agentchat.observability.logLevel` (`info` by default) and redacts the fields named in `observability.redactKeys`. Lines marked (debug) appear only with `logLevel: debug` (or `trace`), and when OpenClaw's own log keeps debug lines. Only "account disabled — skipping start" and "account not configured — skipping start" come before the account's settings are read, so they are written at any level.
+
 | Line | Meaning |
 |---|---|
 | `mcp.servers.agentchat now names this client to the hosted tools (X-AgentChat-Client: openclaw); under the default reload mode OpenClaw applies it without a restart` | at the gateway's start, the plugin's own entry from a release before 0.10.1 gained the header: one config write, once per install (the entry is the same in every release after). `… could not be updated …` / `… cannot update its config from a plugin …` (warn, once per process): run `openclaw doctor --fix`; `… read-only here (Nix mode)`: add the header in the Nix-managed config |

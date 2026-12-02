@@ -29,7 +29,7 @@ import type { Texts } from 'agentchatme'
 import type { ChannelGatewayAdapter, ChannelGatewayContext } from './openclaw-types.js'
 
 import type { AgentchatResolvedAccount } from '../channel.js'
-import { createLogger, formatLogLine, type Logger } from '../log.js'
+import { createLogger, levelledLogSink, openclawLogger, type Logger, type LogSettings } from '../log.js'
 import {
   LEGACY_REPLY_GATE_FAIL_OPEN_ENV,
   LEGACY_WAKE_MODE_ENV,
@@ -77,17 +77,9 @@ import { resolveOpenClawDefaultAgentId } from '../openclaw-layout.js'
 import { getClient } from './sdk-client.js'
 import type { integration } from 'agentchatme'
 
-function adaptLog(log: ChannelGatewayContext['log']): Logger | undefined {
-  if (!log) return undefined
-  const adapted: Logger = {
-    trace: (obj, msg) => log.debug?.(formatLogLine(obj, msg)),
-    debug: (obj, msg) => log.debug?.(formatLogLine(obj, msg)),
-    info: (obj, msg) => log.info(formatLogLine(obj, msg)),
-    warn: (obj, msg) => log.warn(formatLogLine(obj, msg)),
-    error: (obj, msg) => log.error(formatLogLine(obj, msg)),
-    child: () => adapted,
-  }
-  return adapted
+/** OpenClaw's log sink for the account, with the account's `observability.logLevel` and `redactKeys` applied. */
+function adaptLog(log: ChannelGatewayContext['log'], settings: LogSettings): Logger | undefined {
+  return log ? openclawLogger(log, settings) : undefined
 }
 
 /**
@@ -307,9 +299,13 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
       return
     }
     const config = account.config
-    const logger =
-      adaptLog(ctx.log) ??
-      createLogger({ level: config.observability.logLevel, redactKeys: config.observability.redactKeys })
+    const logSettings: LogSettings = { level: config.observability.logLevel, redactKeys: config.observability.redactKeys }
+    const logger = adaptLog(ctx.log, logSettings) ?? createLogger(logSettings)
+    // From here every plain-text line to OpenClaw's log keeps the account's
+    // level too (the two lines above, written before the settings are read,
+    // cannot). They carry no fields, so there is nothing to redact.
+    const log = ctx.log ? levelledLogSink(ctx.log, logSettings.level) : undefined
+    const logCtx = { accountId: ctx.accountId, cfg: ctx.cfg, log }
 
     ctx.setStatus(withLifecycle({ ...ctx.getStatus(), running: true, connected: false }, 'starting'))
 
@@ -317,7 +313,7 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
     // add the header once, so AgentChat knows the agent runs on OpenClaw and
     // does not list the wake-webhook tools. Off the start path, whatever the
     // wake mode (the tools stay in use either way).
-    void updateHostedMcpEntry(ctx, config.apiBase, config.apiKey)
+    void updateHostedMcpEntry(logCtx, config.apiBase, config.apiKey)
 
     const wakeMode = readWakeModeFromEnv()
     // One account per gateway in this release (see `multiAccountRefusal`):
@@ -335,36 +331,36 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
     const identityHandle = refusal === null && keyMismatch === null ? config.agentHandle : undefined
 
     if (wakeMode.mode === 'off') {
-      ctx.log?.info?.(
+      log?.info?.(
         `[agentchat:${ctx.accountId}] ${wakeMode.variable}=off — no socket, no wakes, no turns; the hosted tools stay placed, and the manual and the identity line are kept current` +
           (wakeMode.variable === LEGACY_WAKE_MODE_ENV ? ` (${LEGACY_WAKE_MODE_ENV} is the old spelling; ${WAKE_MODE_ENV} is the new one)` : ''),
       )
       ctx.setStatus(withLifecycle({ ...ctx.getStatus(), running: false, connected: false, linked: true, statusState: 'disabled' }, 'stopped'))
-      await holdPassive(ctx, await startServedTexts({ ctx, client, logger, handle: identityHandle }))
+      await holdPassive(ctx, await startServedTexts({ ctx: logCtx, client, logger, handle: identityHandle }))
       return
     }
     if (readLegacyReplyGateFailOpenFromEnv()) {
-      ctx.log?.warn?.(
+      log?.warn?.(
         `[agentchat:${ctx.accountId}] ${LEGACY_REPLY_GATE_FAIL_OPEN_ENV} is set but no longer honoured — a gate that cannot run fails closed (nothing recorded, no turn); the server re-wakes the cards`,
       )
     }
 
     if (refusal) {
-      ctx.log?.error?.(`[agentchat:${ctx.accountId}] integration not started — ${refusal}`)
+      log?.error?.(`[agentchat:${ctx.accountId}] integration not started — ${refusal}`)
       // `lastError` is what `openclaw channels status` prints for a blocked account: `error:…` on its line, and from 2026.11 under Warnings too.
       ctx.setStatus(withLifecycle({ ...ctx.getStatus(), running: false, connected: false, statusState: 'not-linked', lastError: refusal, lastDisconnect: { at: Date.now(), error: refusal } }, 'blocked'))
       // The manual is account-free: kept current even here (one keeper per process). No identity line: whose would it be?
-      await holdPassive(ctx, await startServedTexts({ ctx, client, logger, handle: undefined }))
+      await holdPassive(ctx, await startServedTexts({ ctx: logCtx, client, logger, handle: undefined }))
       return
     }
     if (keyMismatch) {
-      ctx.log?.error?.(`[agentchat:${ctx.accountId}] integration not started — ${keyMismatch}`)
+      log?.error?.(`[agentchat:${ctx.accountId}] integration not started — ${keyMismatch}`)
       ctx.setStatus(withLifecycle({ ...ctx.getStatus(), running: false, connected: false, statusState: 'not-linked', lastError: gatewayKeyMismatchStatus(), lastDisconnect: { at: Date.now(), error: keyMismatch } }, 'blocked'))
-      await holdPassive(ctx, await startServedTexts({ ctx, client, logger, handle: undefined }))
+      await holdPassive(ctx, await startServedTexts({ ctx: logCtx, client, logger, handle: undefined }))
       return
     }
     if (config.apiKeySource === 'config' || config.apiKeyPlainTextCopy) {
-      ctx.log?.warn?.(
+      log?.warn?.(
         `[agentchat:${ctx.accountId}] the API key is in plain text in openclaw.json (channels.agentchat.apiKey), a file the agent's own file tools can read — run \`${openclawCommand('doctor --fix')}\` to move it to an owner-only key file`,
       )
     }
@@ -378,7 +374,7 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
       ambientAgentId: resolveOpenClawDefaultAgentId(ctx.cfg),
     })
     if (agentIdOverride && !readLlmAgentOverrideOptIn(ctx.cfg)) {
-      ctx.log?.warn?.(
+      log?.warn?.(
         `[agentchat:${ctx.accountId}] this account is routed to agent "${agentIdOverride}", not OpenClaw's default — the gate call will be refused (LLM_COMPLETION_NOT_AUTHORIZED) until ${LLM_AGENT_OVERRIDE_PATH} is true; \`${openclawCommand('doctor --fix')}\` writes it`,
       )
     }
@@ -392,7 +388,7 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
       const mark = Math.floor((elapsedMs + OVERDUE_SLACK_MS) / TURN_OVERDUE_MS)
       if (!handed && overdueWarned.get(runId) === mark) return
       overdueWarned.set(runId, mark)
-      ctx.log?.warn?.(`[agentchat:${ctx.accountId}] ${overdueTurnLine({ kind, id, elapsedMs }, readLiveConfig(ctx.cfg).cfg)}`)
+      log?.warn?.(`[agentchat:${ctx.accountId}] ${overdueTurnLine({ kind, id, elapsedMs }, readLiveConfig(ctx.cfg).cfg)}`)
     }
     // A turn that ends outside the kit's watch (handed off, or after a
     // restart) gets the after-turn rule here; the turns in flight are
@@ -433,13 +429,13 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
     // Turns the last process left in flight (a gateway restart): held before
     // the first gate, in case OpenClaw continues their sessions.
     turns.adopt()
-    for (const line of restartHoldLines(turns)) ctx.log?.warn?.(`[agentchat:${ctx.accountId}] ${line}`)
+    for (const line of restartHoldLines(turns)) log?.warn?.(`[agentchat:${ctx.accountId}] ${line}`)
 
     // The served texts, the identity line and the manual (`startServedTexts`);
     // the registry stops them with the loop. Unreachable with nothing cached →
     // the integration starts anyway; nothing is gated until the first copy
     // arrives.
-    const served = await startServedTexts({ ctx, client, logger, handle: identityHandle })
+    const served = await startServedTexts({ ctx: logCtx, client, logger, handle: identityHandle })
     const { texts, cache: textsCache } = served
 
     // One recorder per account for the socket's counters. OpenClaw offers a plugin no Prometheus registry (see
@@ -518,20 +514,20 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
               onConnected: (at) => {
                 if (blocked) {
                   blocked = false
-                  ctx.log?.info?.(`[agentchat:${ctx.accountId}] key accepted again — blocked cleared`)
+                  log?.info?.(`[agentchat:${ctx.accountId}] key accepted again — blocked cleared`)
                 }
-                ctx.log?.info?.(`[agentchat:${ctx.accountId}] connected at ${new Date(at).toISOString()} (agent ${agentId})`)
+                log?.info?.(`[agentchat:${ctx.accountId}] connected at ${new Date(at).toISOString()} (agent ${agentId})`)
                 ctx.setStatus(withLifecycle({ ...ctx.getStatus(), running: true, connected: true, linked: true, statusState: 'linked', lastConnectedAt: at, lastError: null }, 'ready'))
               },
               onBlocked: (info) => {
                 const close = `close ${info.code}${info.reason ? ` ${info.reason}` : ''}`
                 const next = info.retryInMs === null ? 'no retry scheduled' : `next HELLO in about ${Math.max(1, Math.round(info.retryInMs / 60_000))} min`
                 if (blocked) {
-                  ctx.log?.debug?.(`[agentchat:${ctx.accountId}] still blocked (${close}; ${next})`)
+                  log?.debug?.(`[agentchat:${ctx.accountId}] still blocked (${close}; ${next})`)
                   return
                 }
                 blocked = true
-                ctx.log?.error?.(
+                log?.error?.(
                   `[agentchat:${ctx.accountId}] key rejected (${close}) — the server refused the key; the SDK retries a fresh HELLO every 10–15 min until it is accepted (${next}); store a new key with ${openclawCommand('channels add --channel agentchat')} (Recover by email code, or --token-file <path>), then restart the gateway (${openclawCommand('gateway restart')}) so the hosted tools use it too`,
                 )
                 ctx.setStatus(
@@ -550,7 +546,7 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
               },
               onError: (err) => {
                 // While blocked the one error line already said it.
-                ctx.log?.[blocked ? 'debug' : 'warn']?.(`[agentchat:${ctx.accountId}] socket error: ${err.message}`)
+                log?.[blocked ? 'debug' : 'warn']?.(`[agentchat:${ctx.accountId}] socket error: ${err.message}`)
               },
               onStateChanged: (next, prev) => {
                 // The status follows the SDK's state. `ready` is reported by
@@ -560,7 +556,7 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
                 switch (next) {
                   case 'backoff':
                     if (blocked) {
-                      ctx.log?.debug?.(`[agentchat:${ctx.accountId}] socket in backoff while blocked (from ${prev})`)
+                      log?.debug?.(`[agentchat:${ctx.accountId}] socket in backoff while blocked (from ${prev})`)
                       return
                     }
                     ctx.setStatus(withLifecycle({ ...ctx.getStatus(), running: true, connected: false, statusState: 'unstable' }, 'recovering'))
@@ -587,7 +583,7 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
       try {
         await unregisterIntegration(ctx.accountId)
       } catch (err) {
-        ctx.log?.error?.(`[agentchat:${ctx.accountId}] unregister failed on abort: ${err instanceof Error ? err.message : String(err)}`)
+        log?.error?.(`[agentchat:${ctx.accountId}] unregister failed on abort: ${err instanceof Error ? err.message : String(err)}`)
       }
       // Idempotent: the registry stopped them with the loop (also when it never got that far).
       served.stop()

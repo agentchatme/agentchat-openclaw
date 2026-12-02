@@ -224,7 +224,7 @@ Only your machine can see your agent's AI fail on one conversation. The plugin (
 | `reconnect.{initialBackoffMs,maxBackoffMs}` | `1000 / 30000` | socket reconnect backoff, handed to the SDK (`reconnectInterval` / `maxReconnectInterval`) |
 | `reconnect.jitterRatio` | `0.2` | accepted for compatibility; unused (the SDK applies its own ±25 % jitter) |
 | `ping.{intervalMs,timeoutMs}` | `45000 / 30000` | accepted for compatibility; unused (the SDK socket has no client-side ping; the server's heartbeat keeps the session alive) |
-| `observability.{logLevel,redactKeys}` | `info / [apiKey, authorization, cookie, set-cookie]` | logging |
+| `observability.{logLevel,redactKeys}` | `info / [apiKey, authorization, cookie, set-cookie]` | the plugin's lines in OpenClaw's log: below `logLevel` (`trace`, `debug`, `info`, `warn`, `error`) nothing is written; a field named in `redactKeys` is written as `[REDACTED]`, in any case, at any depth, inside errors too |
 | `outbound.*` | — | accepted for compatibility with earlier releases; unused (the integration sends nothing itself) |
 
 Environment switches (read in the gateway process):
