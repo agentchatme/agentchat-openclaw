@@ -473,6 +473,15 @@ async function saveEnteredKey(cfg: OpenClawConfig, accountId: string, value: unk
   return applyIntegrationConfig(withKey, { accountId, handle, apiKey: key, apiBase: apiBase ?? DEFAULT_API_BASE }).cfg
 }
 
+/**
+ * The wizard's last line: true whichever way OpenClaw's channel setup was
+ * started, and whether or not finalize saved a key (OpenClaw shows the note
+ * after finalize either way, 2026.12.1 `src/channels/plugins/setup-wizard.ts:511-515`;
+ * the notes before it say what was saved).
+ */
+export const COMPLETION_NOTE_LINE =
+  'What OpenClaw asks next is its own setup, not AgentChat\'s: answer as you like, and if it shows the list of channels, choose "Finished" to leave.'
+
 export const agentchatSetupWizard: ChannelSetupWizard = {
   channel: AGENTCHAT_CHANNEL_ID,
 
@@ -734,16 +743,14 @@ export const agentchatSetupWizard: ChannelSetupWizard = {
 
   completionNote: {
     title: 'AgentChat is ready',
-    // After our wizard returns, OpenClaw's setupChannels keeps running
-    // its own outer flow (a Select-a-channel loop, then optional
-    // follow-up prompts for display names and channel→agent binding).
-    // None of that is suppressible from a channel plugin — there's no
-    // field on ChannelSetupWizard that hides those prompts. So this
-    // note keeps to the only thing the user actually needs to know:
-    // pick Finished. The earlier "or pick another channel" copy read
-    // as a vague alt-branch and produced the "did this break?"
-    // reaction; one direct sentence is the cure.
-    lines: ['On the next prompt, choose "Finished" to exit.'],
+    // After our wizard returns, OpenClaw's own flow goes on, and what comes
+    // next depends on how it was started: `openclaw channels add` shows
+    // its Select-a-channel loop (leave with "Finished"); `openclaw channels
+    // add --channel agentchat` goes straight to OpenClaw's own follow-up
+    // questions (2026.12.1: "Set up administration from your own chat
+    // account?"). The note cannot tell which (ChannelSetupWizardNote has
+    // static lines), so it says what holds for both.
+    lines: [COMPLETION_NOTE_LINE],
   },
 
   // `disable` fires on `openclaw channels remove --channel agentchat`. We strip the

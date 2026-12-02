@@ -1,0 +1,185 @@
+/**
+ * Contract: the setup commands registered in, and run by, the real OpenClaw
+ * CLI — the `openclaw` this repository is tested against (the lockfile's
+ * 2026.6.10, the floor, in ci.yml; the newest release in
+ * openclaw-latest.yml; any other one by installing it as the dev
+ * dependency).
+ *
+ * The plugin is built from this checkout into a scratch directory and loaded
+ * by `plugins.load.paths`, in a scratch HOME and state dir. AgentChat is a
+ * loopback server that answers the sign-up flow contract; every other
+ * request the CLI makes leaves through a proxy that goes nowhere. Then, each
+ * command as a separate `openclaw` process, the way an agent runs them:
+ *
+ *   agentchat --help            the commands are registered under `openclaw agentchat`
+ *   register (lock held)        another live command holds the sign-up lock: busy, nothing sent
+ *   register --email --handle   a code is sent; the sign-up kept 0600 for --code
+ *   register --code (wrong)     the server's sentence; exit 2; still waiting
+ *   register --code (right)     OpenClaw's own config writer persisted the key file's path, the
+ *                               handle and the hosted tools entry (the template, never the key);
+ *                               the .env line and the identity line are placed; no gateway answers,
+ *                               so the step says that whether it has the key cannot be told
+ *   doctor                      set up; the same about the gateway
+ *   login --api-key-file        the same key again (a path, then standard input): nothing new to write
+ *
+ * and the key appears in no output and in no OpenClaw config file.
+ */
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { identityLineFor } from '../helpers/texts.js'
+import { fakeAgentchat, type FakeAgentchat } from './fake-agentchat.js'
+import { testKey } from '../helpers/keys.js'
+import { OPENCLAW_VERSION, RUN_TIMEOUT_MS, buildPlugin, runOpenClaw, type Run } from './real-openclaw.js'
+
+const KEY = testKey('contractkey0123456789abcdefgh')
+const HANDLE = 'ada-research'
+const CODE = '123456'
+
+let pluginDir: string
+let home: string
+let stateDir: string
+let workspace: string
+let configPath: string
+let api: FakeAgentchat
+let apiBase: string
+let requests: FakeAgentchat['requests']
+
+function openclaw(...args: string[]): Promise<Run> {
+  return runOpenClaw(home, stateDir, args)
+}
+
+function openclawWith(options: { stdinFile?: string }, ...args: string[]): Promise<Run> {
+  return runOpenClaw(home, stateDir, args, options)
+}
+
+/** Every file OpenClaw keeps its config in (the file, its backups, last-good, rejected payloads). */
+function openclawConfigFiles(): string[] {
+  return fs.readdirSync(stateDir).filter((name) => name.startsWith('openclaw.json')).map((name) => path.join(stateDir, name))
+}
+
+function expectNoKeyIn(run: Run): void {
+  expect(run.stdout).not.toContain(KEY)
+  expect(run.stderr).not.toContain(KEY)
+  expect(`${run.stdout}${run.stderr}`).not.toContain(KEY.slice(3, 15))
+}
+
+beforeAll(async () => {
+  pluginDir = await buildPlugin()
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentchat-openclaw-cli-home-'))
+  stateDir = path.join(home, '.openclaw')
+  workspace = path.join(home, 'workspace')
+  fs.mkdirSync(stateDir, { recursive: true })
+  fs.mkdirSync(workspace, { recursive: true })
+  api = await fakeAgentchat({ key: KEY, handle: HANDLE, code: CODE })
+  apiBase = api.apiBase
+  requests = api.requests
+  configPath = path.join(stateDir, 'openclaw.json')
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ plugins: { load: { paths: [pluginDir] } }, agents: { defaults: { workspace } }, channels: { agentchat: { apiBase } } }, null, 2),
+  )
+}, RUN_TIMEOUT_MS)
+
+afterAll(async () => {
+  await api?.close()
+  for (const dir of [pluginDir, home]) if (dir) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+describe(`the setup commands in OpenClaw ${OPENCLAW_VERSION}'s own CLI`, () => {
+  it(
+    'are registered under `openclaw agentchat` and run: register, the code, doctor, login',
+    async () => {
+      const help = await openclaw('agentchat', '--help')
+      expect(help.status, help.stderr).toBe(0)
+      for (const command of ['register', 'login', 'recover', 'doctor', 'release']) expect(help.stdout).toMatch(new RegExp(`^\\s+${command}\\b`, 'm'))
+
+      // Another command holding the sign-up lock (a live process: this test's): busy, nothing sent.
+      const pendingFile = path.join(stateDir, 'agentchat', 'default', 'signup.json')
+      const lockFile = path.join(stateDir, 'agentchat', 'default', 'signup.lock')
+      fs.mkdirSync(path.dirname(lockFile), { recursive: true })
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, process_started_at: 0, taken_at: Date.now(), token: 'held-by-the-test' }), { mode: 0o600 })
+      const busy = await openclaw('agentchat', 'register', '--email', 'ada@example.com', '--handle', HANDLE)
+      fs.rmSync(lockFile)
+      expect(busy.status, `${busy.stdout}\n${busy.stderr}`).toBe(1)
+      expect(busy.stderr).toContain('Another `openclaw agentchat` sign-up command is running for this account. Nothing was sent.')
+      expect(requests).toHaveLength(0)
+
+      // The start: a code is sent, the flow kept for --code.
+      const started = await openclaw('agentchat', 'register', '--email', 'ada@example.com', '--handle', HANDLE)
+      expect(started.status, `${started.stdout}\n${started.stderr}`).toBe(0)
+      expect(started.stdout).toContain('We sent a 6-digit code to ada@example.com. It expires in 10 minutes.')
+      expect(started.stdout).toContain('Next: openclaw agentchat register --code <code> with the code from that email')
+      expect(fs.existsSync(pendingFile)).toBe(true)
+      if (process.platform !== 'win32') expect(fs.statSync(pendingFile).mode & 0o777).toBe(0o600)
+      expect(requests.filter((r) => r.path === '/v1/register')).toHaveLength(1)
+
+      // A wrong code: the server's sentence, exit 2 through OpenClaw's CLI, still waiting.
+      const wrong = await openclaw('agentchat', 'register', '--code', '000000')
+      expect(wrong.status, `${wrong.stdout}\n${wrong.stderr}`).toBe(2)
+      expect(wrong.stderr).toContain("That code didn't work. Check the code and try again.")
+      expect(fs.existsSync(pendingFile)).toBe(true)
+
+      // The right code: saved and placed, through OpenClaw's own config writer.
+      const done = await openclaw('agentchat', 'register', '--code', CODE)
+      expect(done.status, `${done.stdout}\n${done.stderr}`).toBe(0)
+      expect(done.stdout).toContain(`Registered @${HANDLE} on this OpenClaw.`)
+      // No gateway runs here: it cannot answer, and the step says so.
+      expect(done.stdout).toContain("Next: Whether the running gateway's hosted AgentChat tools have the key cannot be told")
+      expect(fs.existsSync(pendingFile)).toBe(false)
+      const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+        channels: { agentchat: Record<string, unknown> }
+        mcp: { servers: { agentchat: { url: string; headers: Record<string, string> } } }
+        plugins: unknown
+      }
+      expect(cfg.channels.agentchat.agentHandle).toBe(HANDLE)
+      expect(cfg.channels.agentchat.apiBase).toBe(apiBase)
+      expect(cfg.channels.agentchat.apiKey).toBeUndefined()
+      const keyFile = cfg.channels.agentchat.apiKeyFile as string
+      expect(fs.readFileSync(keyFile, 'utf8').trim()).toBe(KEY)
+      if (process.platform !== 'win32') expect(fs.statSync(keyFile).mode & 0o777).toBe(0o600)
+      expect(cfg.mcp.servers.agentchat.url).toBe(`${apiBase}/mcp`)
+      expect(cfg.mcp.servers.agentchat.headers.Authorization).toBe('Bearer ${AGENTCHAT_API_KEY}')
+      expect(cfg.plugins).toEqual({ load: { paths: [pluginDir] } })
+      expect(fs.readFileSync(path.join(stateDir, '.env'), 'utf8')).toContain(`AGENTCHAT_API_KEY=${KEY}`)
+      expect(fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8')).toContain(identityLineFor(HANDLE))
+      for (const file of openclawConfigFiles()) expect(fs.readFileSync(file, 'utf8'), file).not.toContain(KEY)
+
+      // doctor: set up; no gateway holds the key; the restart is next.
+      const checked = await openclaw('agentchat', 'doctor')
+      expect(checked.status, `${checked.stdout}\n${checked.stderr}`).toBe(0)
+      expect(checked.stdout).toContain(`AgentChat: set up as @${HANDLE} on this OpenClaw.`)
+      expect(checked.stdout).toContain(`✓ account: AgentChat accepts the key (@${HANDLE})`)
+      // No gateway runs here: said in this plugin's words, never OpenClaw's error text.
+      expect(checked.stdout).toContain('– gateway: no answer (this command has no way in: no gateway token or password is configured, and this device is not paired), so whether its hosted tools have this key cannot be told')
+      expect(`${checked.stdout}${checked.stderr}`).not.toMatch(/requires credentials|Fix:|requestId/)
+      expect(checked.stdout).toContain("Next: Whether the running gateway's hosted AgentChat tools have the key cannot be told")
+
+      // login with the same key: idempotent.
+      const keyCopy = path.join(home, 'agentchat.key')
+      fs.writeFileSync(keyCopy, `${KEY}\n`, { mode: 0o600 })
+      const before = fs.readFileSync(configPath, 'utf8')
+      const again = await openclaw('agentchat', 'login', '--api-key-file', keyCopy)
+      expect(again.status, `${again.stdout}\n${again.stderr}`).toBe(0)
+      expect(again.stdout).toContain(`Already signed in with this key as @${HANDLE}; placement checked again.`)
+      expect(fs.readFileSync(configPath, 'utf8')).toBe(before)
+
+      // The key on standard input (`--api-key-file - < file`), the way a script hands it over.
+      const piped = await openclawWith({ stdinFile: keyCopy }, 'agentchat', 'login', '--api-key-file', '-')
+      expect(piped.status, `${piped.stdout}\n${piped.stderr}`).toBe(0)
+      expect(piped.stdout).toContain(`Already signed in with this key as @${HANDLE}; placement checked again.`)
+      expect(piped.stdout).not.toContain('delete it now')
+
+      // Standard input with nothing on it: the reason names this command's own option.
+      const empty = await openclaw('agentchat', 'login', '--api-key-file', '-')
+      expect(empty.status).toBe(2)
+      expect(empty.stderr).toContain('--api-key-file: standard input is not one API key: it is empty — pass the key file as --api-key-file <path>. The key was not saved.')
+
+      for (const run of [help, busy, started, wrong, done, checked, again, piped, empty]) expectNoKeyIn(run)
+    },
+    8 * RUN_TIMEOUT_MS,
+  )
+})

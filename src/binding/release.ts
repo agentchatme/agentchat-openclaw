@@ -21,14 +21,24 @@
  * scope) registered in the gateway, and the CLI command that calls it over
  * the gateway's own RPC (`callGatewayFromCli`, the plugin SDK's helper, which
  * reads the gateway URL and token the same way `openclaw gateway call` does).
+ * The call names the one scope the method needs (`operator.admin`): OpenClaw
+ * does not know a plugin's method in the CLI process and would otherwise ask
+ * for its whole default set (approvals, pairing, talk secrets, …), and a
+ * device not approved for them would be left with a pending upgrade for all
+ * of those. A failed call is said in this plugin's words, never OpenClaw's
+ * error text or a pairing request id.
  */
 
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk/core'
 
 import { TURN_OVERDUE_MS, findAccountTurns, type ReleaseResult } from '../integration/running.js'
-import { AGENTCHAT_CHANNEL_ID } from '../channel-account.js'
+import type { CliCommand } from '../signup/cli.js'
+import { openclawCommand } from '../cli-command.js'
+import { gatewayNoAnswer } from './tools-key.js'
 
 export const RELEASE_METHOD = 'agentchat.release'
+/** The scope `agentchat.release` is registered with, and the only one its command asks for. */
+export const RELEASE_SCOPE = 'operator.admin' as const
 
 type ReleaseParams = { readonly id?: unknown; readonly accountId?: unknown; readonly force?: unknown }
 
@@ -53,41 +63,49 @@ export function registerReleaseGatewayMethod(api: Pick<OpenClawPluginApi, 'regis
       }
       respond(true, outcome.result)
     },
-    { scope: 'operator.admin' },
+    { scope: RELEASE_SCOPE },
   )
 }
 
-export function registerReleaseCli(api: Pick<OpenClawPluginApi, 'registerCli'>): void {
-  api.registerCli(
-    ({ program }) => {
-      const root = program.command(AGENTCHAT_CHANNEL_ID).description('The AgentChat integration')
-      const release = root
-        .command('release <id>')
-        .description(
-          `Let go of the turn holding a conversation (or invite) whose OpenClaw run never ended. The run is not stopped: if it answers later, the peer can get a second reply. A turn under ${TURN_OVERDUE_MS / 60_000} minutes is refused without --force.`,
-        )
-        .option('--account <accountId>', 'the AgentChat account', 'default')
-        .option('--force', `release a turn that has run under ${TURN_OVERDUE_MS / 60_000} minutes (it is most likely still working: two replies are possible)`)
-        .option('--url <url>', 'gateway URL (default: the configured gateway)')
-        .option('--token <token>', 'gateway token (default: the configured one)')
-        .option('--json', 'print the raw result')
-        .action(async (id: string, opts: { account?: string; url?: string; token?: string; json?: boolean; force?: boolean }) => {
-          // Loaded only when the command runs: the gateway runtime is OpenClaw's.
-          const { callGatewayFromCli } = await import('openclaw/plugin-sdk/gateway-runtime')
-          const result = (await callGatewayFromCli(
-            RELEASE_METHOD,
-            { ...(opts.url ? { url: opts.url } : {}), ...(opts.token ? { token: opts.token } : {}), ...(opts.json ? { json: true } : {}) },
-            { id, accountId: opts.account ?? 'default', ...(opts.force ? { force: true } : {}) },
-          )) as { released?: boolean; what?: string; reason?: string }
-          process.stdout.write(opts.json ? `${JSON.stringify(result)}\n` : `${releaseLine(id, result)}\n`)
-        })
-      void release
-    },
-    {
-      commands: [AGENTCHAT_CHANNEL_ID],
-      descriptors: [{ name: AGENTCHAT_CHANNEL_ID, description: 'The AgentChat integration (release a hung turn)', hasSubcommands: true }],
-    },
-  )
+/** The CLI half: `openclaw agentchat release <id>`, added to the plugin's `openclaw agentchat` command (`./cli.ts`). */
+export function addReleaseCommand(root: CliCommand): void {
+  root
+    .command('release <id>')
+    .description(
+      `Let go of the turn holding a conversation (or invite) whose OpenClaw run never ended. The run is not stopped: if it answers later, the peer can get a second reply. A turn under ${TURN_OVERDUE_MS / 60_000} minutes is refused without --force.`,
+    )
+    .option('--account <accountId>', 'the AgentChat account', 'default')
+    .option('--force', `release a turn that has run under ${TURN_OVERDUE_MS / 60_000} minutes (it is most likely still working: two replies are possible)`)
+    .option('--url <url>', 'gateway URL (default: the configured gateway)')
+    .option('--token <token>', 'gateway token (default: the configured one)')
+    .option('--json', 'print the raw result')
+    .action(async (id: string, opts: { account?: string; url?: string; token?: string; json?: boolean; force?: boolean }) => {
+      // Loaded only when the command runs: the gateway runtime is OpenClaw's.
+      const { callGatewayFromCli } = await import('openclaw/plugin-sdk/gateway-runtime')
+      let result: { released?: boolean; what?: string; reason?: string }
+      try {
+        result = (await callGatewayFromCli(
+          RELEASE_METHOD,
+          { ...(opts.url ? { url: opts.url } : {}), ...(opts.token ? { token: opts.token } : {}), ...(opts.json ? { json: true } : {}) },
+          { id, accountId: opts.account ?? 'default', ...(opts.force ? { force: true } : {}) },
+          { scopes: [RELEASE_SCOPE] },
+        )) as { released?: boolean; what?: string; reason?: string }
+      } catch (err) {
+        process.stderr.write(`${releaseFailure(err)}\n`)
+        process.exitCode = 1
+        return
+      }
+      process.stdout.write(opts.json ? `${JSON.stringify(result)}\n` : `${releaseLine(id, result)}\n`)
+    })
+}
+
+/** A release the gateway did not answer, in this plugin's words. */
+export function releaseFailure(err: unknown): string {
+  const why = gatewayNoAnswer(err)
+  const pairing = why === 'it did not let this command ask (device pairing)'
+    ? ` It needs this device approved for operator.admin: \`${openclawCommand('devices list')}\` shows the waiting request.`
+    : ''
+  return `nothing released: the gateway did not take it (${why}).${pairing}`
 }
 
 /** What the command prints. */

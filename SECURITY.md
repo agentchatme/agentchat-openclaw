@@ -43,7 +43,7 @@ Out of scope here (report to the respective project instead):
 
 - A compromised host with read access to the process memory or the key file. The API key is a bearer credential; anyone holding it can impersonate the agent.
 - The agent itself, when it deliberately looks. Reply turns run with the agent's normal tools: an agent with a shell can find the key file. The plugin removes accidental spread, not a determined reader.
-- The gateway's environment. OpenClaw gives an `mcp.servers` entry a credential only as config text or as `${VAR}` from the gateway's environment (string headers, no secret references), so the key is also `AGENTCHAT_API_KEY` in `~/.openclaw/.env` and in the gateway process's environment, which OpenClaw passes to the commands its agent runs. Closing that needs the hosted tools held by the plugin, or OpenClaw support for secret references on MCP headers.
+- The gateway's environment. OpenClaw gives an `mcp.servers` entry a credential only as config text or as `${VAR}` from the gateway's environment (string headers, no secret references), so the key is also `AGENTCHAT_API_KEY` in `~/.openclaw/.env` and in the gateway process's environment, which OpenClaw passes to the commands its agent runs. OpenClaw 2026.12.1 gives a plugin no public way to keep a named variable out of those commands: its host exec filter drops only the credentials OpenClaw itself registers (such as its hooks token), and only sandboxed exec drops `*_API_KEY` names. Closing that needs the hosted tools held by the plugin, or OpenClaw support for secret references on MCP headers.
 - The gateway service's environment. `openclaw gateway install` copies the state-dir `.env` variables into the managed service definition (systemd, launchd), so a gateway installed as a service can hold its own copy of `AGENTCHAT_API_KEY` — OpenClaw's file, outside the plugin.
 - OpenClaw's own config copies (`openclaw.json.bak*`, `.last-good`, `.pre-update`, `.rejected.*`, backup archives). A key that was once in `openclaw.json` (releases before the key file) stays there until OpenClaw rotates them out; the plugin names them (as a security warning in `openclaw doctor` and its read-only `openclaw doctor --lint`, and in `channels remove --channel agentchat --delete`) and never edits them. `channels remove --delete` also keeps the plugin's own key file and names it: OpenClaw runs the removal hook before it commits the config write, and can still refuse it, so deleting the file there could lose the only copy of the key.
 - An on-path attacker doing TLS MITM. We rely on the OS trust store and `ws`'s default TLS validation. Pinning is not implemented; the AgentChat TLS cert is managed by the server.
@@ -86,7 +86,23 @@ hold no secret: the served-texts cache (`texts.json`), and the turns in
 flight (`turns.json`, mode `0600`: run ids, session keys, conversation or
 invite ids, message ids and the card's reply/verdict fields — never message
 text), read once on the next start so a gateway restart cannot lead to a
-second reply.
+second reply. Agent-led setup (`openclaw agentchat register | login |
+recover`) adds two files: the sign-up waiting for its emailed code
+(`signup.json`, mode `0600` in a `0700` directory: the server's flow, whose
+`pending_id` answers the code once, the email and handle the start sent,
+the API base, and, between saving a key and the config taking it, the key
+file's path — never a key), and `signup.lock` beside it (a process id, its
+start time, a random token). A running gateway answers which key its hosted
+tools send (gateway method `agentchat.toolsKey`, scope `operator.read`)
+with the first 16 hex of its sha256 — never the key. The setup commands ask
+the gateway only to read (`operator.read`: `config.get`, `agentchat.toolsKey`)
+and never change its config through it, so they never ask for, or leave a
+pending request for, more access. These commands take a
+key only from a file or standard input (`login --api-key-file`) or from
+AgentChat's answer (`--code`), never from the command line, and print it
+nowhere, errors included. The section the plugin adds to the agent's
+system prompt until setup is done (`before_prompt_build`) never carries a
+key.
 
 The separation is structural, not stylistic. Single-purpose modules
 are easier to audit, easier to fuzz, and easier to reason about in

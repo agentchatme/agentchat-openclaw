@@ -329,7 +329,9 @@ describe('manifest sync', () => {
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
     expect(manifest.channelEnvVars).toBeUndefined()
     expect(manifest.setup.providers).toEqual([{ id: 'agentchat', envVars: ['AGENTCHAT_API_KEY', 'AGENTCHAT_API_BASE'] }])
-    const known = new Set(['id', 'name', 'description', 'version', 'kind', 'channels', 'skills', 'setup', 'configSchema', 'uiHints', 'contracts', 'mcpServers', 'channelConfigs', 'channelAccountKeyPolicies'])
+    // `activation` (`onCapabilities: ["hook"]`): OpenClaw's documented manifest field (docs/plugins/manifest.md, 2026.6.10 and
+    // 2026.12.1) that has a gateway load the plugin for its setup-section hook before the channel is configured.
+    const known = new Set(['id', 'name', 'description', 'version', 'kind', 'channels', 'skills', 'activation', 'setup', 'configSchema', 'uiHints', 'contracts', 'mcpServers', 'channelConfigs', 'channelAccountKeyPolicies'])
     expect(Object.keys(manifest).filter((k) => !known.has(k))).toEqual([])
   })
 
