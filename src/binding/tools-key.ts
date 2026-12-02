@@ -50,15 +50,17 @@ export type GatewayRetry = 'restart' | 'brief' | 'never'
 
 /**
  * The gateway's answer, or why there was none and whether asking again can
- * help. `configPending`: the gateway reports a config revision on disk that
- * its runtime has not applied yet (its `config.get` answers
- * `configRevisionHash` and `appliedConfigHash`, 2026.12.1
- * `src/gateway/config-get-response.ts:31-36`; the applied one moves when a
- * reload or restart is applied, `src/config/runtime-snapshot.ts:405-412`).
- * Undefined when the gateway does not say (2026.6.10).
+ * help. `configApplied`: whether the config revision the gateway reads is
+ * the one its runtime applied (its `config.get` answers `configRevisionHash`
+ * and `appliedConfigHash`, 2026.12.1 `src/gateway/config-get-response.ts:31-36`).
+ * Only `true` is used, and only to say that nothing will change by itself:
+ * `false` does not mean a change is coming (the revision is hashed with the
+ * environment as it is at the read, and `config.get` can answer from a cache,
+ * `:56-68`). Undefined unless both are strings (2026.6.10 answers neither;
+ * 2026.12.1 answers `appliedConfigHash: null` before any is applied).
  */
 export type GatewayToolsKey =
-  | { readonly answered: true; readonly key: string | null; readonly configPending?: boolean }
+  | { readonly answered: true; readonly key: string | null; readonly configApplied?: boolean }
   | { readonly answered: false; readonly reason: string; readonly retry?: GatewayRetry }
 
 /** The first 16 hex of the key's sha256 (the key file's name uses the same). */

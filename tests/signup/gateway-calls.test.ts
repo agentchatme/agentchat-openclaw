@@ -119,19 +119,22 @@ describe('the config write', () => {
     expect(calls.some((call) => call.method === 'config.patch')).toBe(false)
   })
 
-  it('says whether the gateway still has a config to apply (2026.12.1 config.get: the revision read vs the one applied); nothing when it does not say', async () => {
+  it('says whether the config the gateway reads is the one it applied (2026.12.1 config.get), only when both revisions are strings', async () => {
     const host = () => cliHost('default', () => ({}))
     let revision: Record<string, unknown> = { configRevisionHash: 'rev-2', appliedConfigHash: 'rev-1' }
     answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', ...revision } : { key: null })
-    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configPending: true })
+    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configApplied: false })
     revision = { configRevisionHash: 'rev-2', appliedConfigHash: 'rev-2' }
-    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configPending: false })
+    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configApplied: true })
     // The tools already send the key the caller hopes for: nothing more to ask.
     calls.length = 0
     answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', configRevisionHash: 'rev-2', appliedConfigHash: 'rev-2' } : { key: DIGEST })
     expect(await host().gatewayToolsKey(DIGEST)).toEqual({ answered: true, key: DIGEST })
     expect(calls.map((call) => call.method)).toEqual(['config.get', 'agentchat.toolsKey'])
     answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', ...revision } : { key: null })
+    // 2026.12.1 before any config is applied: a null applied revision is no claim.
+    revision = { configRevisionHash: 'rev-2', appliedConfigHash: null }
+    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null })
     // 2026.6.10 answers neither field: no claim either way.
     revision = {}
     expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null })

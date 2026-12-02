@@ -120,17 +120,19 @@ async function gatewayOwner(mutation: typeof import('openclaw/plugin-sdk/config-
 }
 
 /**
- * Whether the gateway has a config revision on disk it has not applied yet:
- * its `config.get` answers the revision it read and the one its runtime
- * applied (2026.12.1 `src/gateway/config-get-response.ts:31-36`); they differ
- * while a reload waits, e.g. for the turn that ran this command to end.
- * Undefined when the gateway does not say (2026.6.10) or did not answer.
+ * Whether the config the gateway reads is the one its runtime applied: its
+ * `config.get` answers both revisions (2026.12.1
+ * `src/gateway/config-get-response.ts:31-36`). Undefined unless both are
+ * non-empty strings (2026.6.10 answers neither; 2026.12.1 answers a null
+ * applied revision before any) or when the gateway did not answer.
  */
-async function gatewayConfigPending(): Promise<boolean | undefined> {
+async function gatewayConfigApplied(): Promise<boolean | undefined> {
   try {
     const answer = (await callGatewayRead('config.get', {}, OWNER_TIMEOUT_MS)) as { configRevisionHash?: unknown; appliedConfigHash?: unknown } | null
-    if (typeof answer?.configRevisionHash !== 'string' || answer.configRevisionHash.length === 0) return undefined
-    return answer.configRevisionHash !== answer.appliedConfigHash
+    const revision = answer?.configRevisionHash
+    const applied = answer?.appliedConfigHash
+    if (typeof revision !== 'string' || typeof applied !== 'string' || revision.length === 0 || applied.length === 0) return undefined
+    return revision === applied
   } catch {
     return undefined
   }
@@ -166,8 +168,8 @@ export function cliHost(accountId: string, config: () => OpenClawConfig | undefi
       if (owner.state !== 'ours') return { answered: false, reason: owner.reason, retry: owner.retry }
       const answer = await askGatewayToolsKey()
       if (!answer.answered || (expected !== undefined && answer.key === expected)) return answer
-      const configPending = await gatewayConfigPending()
-      return configPending === undefined ? answer : { ...answer, configPending }
+      const configApplied = await gatewayConfigApplied()
+      return configApplied === undefined ? answer : { ...answer, configApplied }
     },
     // Loaded only for a restart step (the CLI runs plugin commands without the plugin runtime, which carries it).
     async openclawVersion() {

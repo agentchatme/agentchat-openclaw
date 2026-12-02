@@ -76,7 +76,6 @@ import {
   storeAccountKey,
   type PlacementStep,
 } from '../integration/placement.js'
-import { openclawVersionAtLeast } from '../integration/run.js'
 import { cachedIdentityLine, identityLineOf, identityTemplateOf, loadServedTexts } from '../integration/texts.js'
 import { expandUserPath, resolveOpenClawStateDir } from '../openclaw-layout.js'
 import { accountCallOptions, checkApiKey } from '../setup-client.js'
@@ -110,11 +109,9 @@ import {
   noAccountLine,
   noPendingLine,
   otherKindLine,
-  pendingApplyStep,
+  mayTakeUpStep,
   restartStep,
   seconds,
-  selfRestartStep,
-  CHANNELS_HOT_FROM,
   shellValue,
   signUpSteps,
   signupNoun,
@@ -776,14 +773,10 @@ async function finishWithKey(
 
   // What the write did to the hosted tools entry (set inside OpenClaw's mutate callback).
   const tools: { outcome: McpEntryOutcome } = { outcome: 'present' }
-  // Whether the write creates the config's `channels` section: before CHANNELS_HOT_FROM that restarts the gateway.
-  let createsChannels = false
   let route: 'gateway' | 'file' | 'unchanged' = 'unchanged'
   try {
     route = await host.config.write((draft) => {
       const before = JSON.stringify(draft)
-      const channels = (draft as { channels?: unknown }).channels
-      createsChannels = !(channels !== null && typeof channels === 'object')
       const configured = readAgentchatConfigField(draft, accountId, 'agentHandle')?.replace(/^@/, '')
       if (configured && configured !== handle && resolveAgentchatApiKey(draft, accountId).ok) throw new IdentityConflict(configured)
       const next = withAccountKey(draft, { accountId, handle, apiKey, apiBase, keyFile })
@@ -827,9 +820,9 @@ async function finishWithKey(
     : `The key could not be written to its key file (${keyFileProblem ?? 'unknown error'}), so openclaw.json holds it for now: run \`${openclawCommand('doctor --fix')}\` once ${stateDir} is writable.`
   // A first key, with a gateway that read this config and .env right before the write, reaches the hosted tools when the gateway
   // takes the change up: wait for that before asking for a restart.
-  const next = await nextAfterPlacement(host, runtime, apiKey, steps, tools.outcome, dotenvHoldsKey && route === 'gateway', createsChannels && route === 'gateway')
-  // The gateway has the key, or takes it up by itself: the key line's "needs a restart" clause would be wrong.
-  const noRestart = next === NOTHING_LEFT || next === pendingApplyStep() || next === selfRestartStep()
+  const next = await nextAfterPlacement(host, runtime, apiKey, steps, tools.outcome, dotenvHoldsKey && route === 'gateway')
+  // The gateway's tools have the key: the key line's "needs a restart" clause would be wrong. Kept whenever that is not confirmed.
+  const noRestart = next === NOTHING_LEFT
   const shown = noRestart ? steps.map((step) => (step.name === 'key' ? { ...step, detail: withoutRestartClause(step.detail) } : step)) : steps
   return report(0, [...params.lines, headline, keyLine, ...formatPlacement(shown), ownProcess, params.after ?? null], next)
 }
@@ -880,23 +873,31 @@ function notSaved(
 }
 
 /** How long a command waits for a running gateway's hosted tools to take up a first key, while the gateway answers. */
-export const FIRST_KEY_PICKUP_MS = 10_000
+export const FIRST_KEY_PICKUP_MS = 5_000
 /**
  * How long it waits while the gateway does not answer: restarting itself to
- * apply the change (2026.6.10 restarts the whole process for a `channels`
- * change; ready again 18 s later in the lab, 2026-12-02).
+ * apply the change (2026.6.10 restarts the whole process for a first
+ * `channels` section; ready again 18 s later in the lab, 2026-12-02).
  */
 export const GATEWAY_RESTART_WAIT_MS = 60_000
-/**
- * How long it waits while the gateway says it has the change but has not
- * applied it: a gateway with nothing running applies a reload within a
- * second or two; one that still has not after this is deferring it for
- * running work — the turn that ran this command, when an agent ran it.
- */
-export const PENDING_APPLY_WAIT_MS = 3_000
 const PICKUP_POLL_MS = 1_000
 
-/** The one step left once the key is saved: re-enable, a failed placement, the tools entry, the restart, or nothing. */
+/**
+ * The one step left once the key is saved: re-enable, a failed placement,
+ * the tools entry, nothing, the restart, or "may": decided only on what the
+ * gateway's hosted tools send, never promised from OpenClaw's internals.
+ *
+ * - The tools send the key: nothing is left.
+ * - They send another key (a variable the gateway already has, which
+ *   `.env` never overrides), or none while the gateway reads the config its
+ *   runtime applied (`configApplied`), or its reload mode is `off`: nothing
+ *   will change by itself, so the restart step.
+ * - They do not yet, and anything else (a reload it defers while this turn
+ *   runs, a restart it makes itself, a gateway that does not say): the "may"
+ *   step. It is not a promise (whether a reload gives the tools the key
+ *   depends on the gateway's environment) and not a restart request; doctor
+ *   in the next turn decides on what the tools send.
+ */
 async function nextAfterPlacement(
   host: SignupHost,
   cfg: OpenClawConfig,
@@ -904,7 +905,6 @@ async function nextAfterPlacement(
   steps: readonly PlacementStep[],
   tools: McpEntryOutcome,
   awaitPickup: boolean,
-  createsChannels: boolean = false,
 ): Promise<string> {
   if (!isAgentchatAccountEnabled(cfg, host.accountId)) return `${agentchatReenableHint(cfg, host.accountId)}.`
   if (steps.some((step) => step.status === 'failed')) return `fix what the ✗ line above says, then run \`${openclawCommand('doctor --fix')}\`; \`${DOCTOR_COMMAND()}\` says what is left.`
@@ -913,46 +913,27 @@ async function nextAfterPlacement(
   const expected = keyDigest(apiKey)
   let gateway = await host.gatewayToolsKey(expected)
   const sleep = host.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
-  const reloadMode = (cfg as { gateway?: { reload?: { mode?: unknown } } }).gateway?.reload?.mode
-  // `off` never applies a config change until the gateway starts again.
-  const reloadApplies = reloadMode !== 'off'
-  // The gateway read this config (and .env) right before the write: it takes the change up, or restarts itself to apply it.
-  // Waited on the clock, each poll's own time included: while it answers without the key, or does not know the question yet,
+  // The gateway read this config (and .env) right before the write: it may take the change up, or restart itself to apply it.
+  // Waited on the clock, each poll's own time included: while it answers without the key or does not know the question yet,
   // briefly; while it does not answer at all or not in time (restarting), up to a minute; a refusal or another config file
   // says the same again, so not at all.
   const started = nowOf(host)
-  while (awaitPickup && !(gateway.answered && gateway.key === keyDigest(apiKey))) {
+  while (awaitPickup && !(gateway.answered && gateway.key === expected)) {
     const waited = nowOf(host) - started
-    const window = gateway.answered
-      ? gateway.configPending === true && reloadApplies
-        ? PENDING_APPLY_WAIT_MS
-        : FIRST_KEY_PICKUP_MS
-      : gateway.retry === 'brief'
-        ? FIRST_KEY_PICKUP_MS
-        : gateway.retry === 'restart'
-          ? GATEWAY_RESTART_WAIT_MS
-          : 0
+    const window = gateway.answered || gateway.retry === 'brief' ? FIRST_KEY_PICKUP_MS : gateway.retry === 'restart' ? GATEWAY_RESTART_WAIT_MS : 0
     if (waited >= window) break
     await sleep(PICKUP_POLL_MS)
     gateway = await host.gatewayToolsKey(expected)
   }
-  if (gateway.answered && gateway.key === keyDigest(apiKey)) return NOTHING_LEFT
-  // The gateway has the change and applies it once running work ends (in a turn, this turn): nothing to restart.
-  if (awaitPickup && gateway.answered && gateway.configPending === true && reloadApplies) return pendingApplyStep()
+  if (gateway.answered && gateway.key === expected) return NOTHING_LEFT
   const openclawVersion = await host.openclawVersion?.()
-  // A first channel on a release that restarts for it: the gateway does so by itself once its running turns and work end
-  // (it defers the restart while the turn that ran this command is still going) — unless its reload mode is `off` or `hot`,
-  // which never restart for a config change (2026.6.10 `src/gateway/config-reload.ts:285-313`).
-  const restartsForChanges = reloadMode === undefined || reloadMode === 'hybrid' || reloadMode === 'restart'
-  if (
-    awaitPickup &&
-    createsChannels &&
-    restartsForChanges &&
-    openclawVersion !== undefined &&
-    !openclawVersionAtLeast(openclawVersion, CHANNELS_HOT_FROM) &&
-    (gateway.answered || gateway.retry !== 'never')
-  ) {
-    return selfRestartStep()
+  if (awaitPickup) {
+    const reloadMode = (cfg as { gateway?: { reload?: { mode?: unknown } } }).gateway?.reload?.mode
+    // Nothing will change by itself: the tools send another key (a variable the gateway has; .env never overrides it), the
+    // config it reads is the one it applied, or it applies none until it starts again.
+    const settled =
+      (gateway.answered && (gateway.key !== null || gateway.configApplied === true)) || reloadMode === 'off'
+    if (!settled && (gateway.answered || gateway.retry !== 'never')) return mayTakeUpStep()
   }
   return restartStep({ openclawVersion, ...(gateway.answered ? {} : { unsure: gateway.reason }) })
 }
@@ -1054,12 +1035,9 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   const toolsOurs = describeMcpEntry(cfg, apiBase, entryKeyAmong(cfg, apiBase, [apiKey, readApiKeyVariable()])) === 'ours'
   // The gateway is local: asked with --offline too (that skips AgentChat only).
   const gateway: GatewayToolsKey | null = toolsOurs ? await host.gatewayToolsKey(keyDigest(apiKey)) : null
+  // Decided only on what the hosted tools send: they have the key, or they do not (the restart step), or the gateway did not say.
   const toolsHaveKey = gateway !== null && gateway.answered && gateway.key === keyDigest(apiKey)
-  // The tools have no key yet, and the gateway has a config it has not applied (a reload waiting for running work to end,
-  // in a turn: that turn): applying it gives them the key. Tools on another key need a restart whatever is applied.
-  const reloadMode = (cfg as { gateway?: { reload?: { mode?: unknown } } }).gateway?.reload?.mode
-  const applyPending = gateway !== null && gateway.answered && gateway.key === null && gateway.configPending === true && reloadMode !== 'off'
-  if (toolsHaveKey || applyPending) {
+  if (toolsHaveKey) {
     // No restart is needed: the key line's restart clause would say otherwise.
     for (let i = 0; i < lines.length; i += 1) if (lines[i]!.startsWith('✓ key: ')) lines[i] = withoutRestartClause(lines[i]!)
   }
@@ -1069,9 +1047,7 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
         ? `– gateway: no answer (${gateway.reason}), so whether its hosted tools have this key cannot be told`
         : toolsHaveKey
           ? '✓ gateway: running, and its hosted tools have this key'
-          : applyPending
-            ? '– gateway: running; it has the new config and applies it once its running turns and other work end, so its hosted tools do not have this key yet'
-            : `✗ gateway: running, but its hosted tools ${gateway.key === null ? 'have no AgentChat key' : 'have another key'} (it read .env before this key was placed)`,
+          : `✗ gateway: running, but its hosted tools ${gateway.key === null ? 'have no AgentChat key' : 'have another key'} (it read .env before this key was placed)`,
     )
   }
   if (pending !== null) lines.push(waitingLine(pending, now))
@@ -1085,7 +1061,6 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   else if (failed.some((check) => check.repair)) next = `run \`${openclawCommand('doctor --fix')}\`, then \`${DOCTOR_COMMAND()}\` again.`
   else if (failed.length > 0) next = 'fix what the ✗ line above says (ask your person if it needs them).'
   else if (gateway === null || toolsHaveKey) next = NOTHING_LEFT
-  else if (applyPending) next = pendingApplyStep()
   else next = restartStep({ openclawVersion: await host.openclawVersion?.(), ...(gateway.answered ? {} : { unsure: gateway.reason }) })
   return report(exit, lines, next)
 }

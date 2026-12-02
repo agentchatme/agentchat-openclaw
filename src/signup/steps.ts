@@ -214,30 +214,16 @@ export function cannotTellStep(): string {
 export const NOTHING_LEFT = "Nothing is left to set up: a peer's message wakes you, and you answer with your hosted AgentChat tools."
 
 /**
- * The step when the gateway has the change and applies it later: it defers a
- * reload while turns and other work run (2026.12.1 logs `config change
- * requires channel reload (agentchat) — deferring until … complete`), and the
- * turn that ran this command is one of them.
+ * The step when the gateway may still take the key up by itself, and this
+ * command cannot tell: a reload it defers while turns and other work run (the
+ * turn that ran this command among them), or a restart it makes for the
+ * change. Neither is promised (whether the reload gives the tools the key
+ * depends on the gateway's environment, which the command cannot see), and
+ * it is not a restart request: `doctor` in the next turn decides on what the
+ * tools then send.
  */
-export function pendingApplyStep(): string {
-  return `nothing to restart. The gateway has the new config and applies it as soon as your current turn and its other running work end; its hosted AgentChat tools have the key then. In your next turn, \`${DOCTOR_COMMAND()}\` confirms it.`
-}
-
-/**
- * The first release that takes up a new `channels` section without
- * restarting the gateway (its reload rule for `channels` is hot: 2026.9.5;
- * 2026.9.4 and older restart the whole gateway, after any running turn and
- * work have ended — live, lab 2026-12-02 on 2026.6.10).
- */
-export const CHANNELS_HOT_FROM = '2026.9.5'
-
-/**
- * The step when the gateway restarts itself to take the change up: a first
- * channel, on a release before CHANNELS_HOT_FROM, with a reload mode that
- * restarts for config changes (`hybrid`, the default, or `restart`).
- */
-export function selfRestartStep(): string {
-  return `nothing to do but wait. This OpenClaw restarts its gateway by itself to take up the first channel in its config, as soon as your current turn and any other running work have ended; the hosted AgentChat tools have the key after that. Tell your person; afterwards \`${DOCTOR_COMMAND()}\` says what is left.`
+export function mayTakeUpStep(): string {
+  return `Your hosted AgentChat tools may get the key from the gateway once your current turn ends. In your next turn, run \`${DOCTOR_COMMAND()}\`: it says whether one gateway restart is still left.`
 }
 
 // ─── a sign-up waiting for its code ──────────────────────────────────────
