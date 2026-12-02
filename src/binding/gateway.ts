@@ -29,7 +29,7 @@ import type { Texts } from 'agentchatme'
 import type { ChannelGatewayAdapter, ChannelGatewayContext } from './openclaw-types.js'
 
 import type { AgentchatResolvedAccount } from '../channel.js'
-import { createLogger, type Logger } from '../log.js'
+import { createLogger, formatLogLine, type Logger } from '../log.js'
 import {
   LEGACY_REPLY_GATE_FAIL_OPEN_ENV,
   LEGACY_WAKE_MODE_ENV,
@@ -122,19 +122,6 @@ export function statusStateFor(state: SocketState): StatusState {
       // connecting, backoff
       return 'unstable'
   }
-}
-
-function formatLogLine(obj: object, msg?: string): string {
-  const head = msg ?? ''
-  const keys = Object.keys(obj)
-  if (keys.length === 0) return head
-  const tail = keys
-    .map((k) => {
-      const val = (obj as Record<string, unknown>)[k]
-      return `${k}=${typeof val === 'string' ? val : JSON.stringify(val)}`
-    })
-    .join(' ')
-  return head ? `${head} ${tail}` : tail
 }
 
 /** Resolve when `signal` aborts; run `onAbort` first so cleanup completes before OpenClaw sees the task end. */

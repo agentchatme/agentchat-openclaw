@@ -9,6 +9,15 @@ This package is in pre-1.0 development.
 
 ## Unreleased
 
+### Quieter install: 11 OpenClaw scan lines instead of 48
+
+OpenClaw 2026.12.1 scans every package a plugin brings as it installs and prints a "Plugin runtime compatibility" line per spot it flags. An install of 0.12.2 printed 48 of them, which an agent installing the plugin by itself reads as trouble.
+
+- **`pino` is gone** (35 lines: its `benchmarks/`, `browser.js`, `lib/caller.js`, and `real-require`). It was the fallback logger for an account start without OpenClaw's log sink, and OpenClaw passes that sink on every account start in every supported release, so the plugin always logged through OpenClaw. The fallback now writes one plain line per entry to stdout, with the same level and redaction settings (`observability.logLevel`, `observability.redactKeys`, now redacted at any depth). What the plugin logs in OpenClaw does not change.
+- **`@sinclair/typebox` is gone** (2 lines). Nothing imported it.
+- **`zod` stays** (11 lines). The config schema needs it, and OpenClaw has offered no zod to plugins since 2026.6.x.
+- `tests/runtime-dependencies.test.ts` pins the runtime dependencies to `agentchatme`, `ws` and `zod`; RUNBOOK.md has a new "Install output" section.
+
 ### The run against the newest OpenClaw: green again, and it alerts
 
 Nothing user-visible: CI and tests only, plus one README correction.

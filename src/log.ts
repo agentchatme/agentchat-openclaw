@@ -1,16 +1,23 @@
 /**
  * Structured logger for the channel plugin.
  *
- * Wraps pino with:
- *   - Secret redaction (`apiKey`, `authorization`, `cookie`, `set-cookie` by default)
- *   - A `child({ correlationId })` helper for per-operation logs
- *   - Graceful integration: when OpenClaw's channel runtime context provides
- *     a logger, we delegate to it so logs stream through the gateway's sink.
+ * In OpenClaw the gateway hands every account its own log sink
+ * (`ChannelGatewayContext.log`), and the plugin writes there
+ * (`adaptLog`, src/binding/gateway.ts): lines in OpenClaw's log, through
+ * the gateway's own levels and file. OpenClaw passes that sink on every
+ * account start in every release the plugin supports (2026.6.10
+ * `src/gateway/server-channels.ts` `startAccount({ …, log })`; 2026.12.1
+ * `createAccountContext`), so the fallback below runs only where no sink
+ * is given, such as a test harness.
+ *
+ * The fallback writes one line per entry to stdout: the time, the level,
+ * then the message and its fields as the gateway path formats them
+ * (`formatLogLine`). It keeps `observability.logLevel` and redacts every
+ * field named in `observability.redactKeys` (`apiKey`, `authorization`,
+ * `cookie`, `set-cookie` by default) at any depth.
  *
  * Never logs the API key. Never logs message bodies above `debug` level.
  */
-
-import pino from 'pino'
 
 export type LogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error'
 
@@ -28,50 +35,68 @@ export interface CreateLoggerOptions {
   redactKeys: readonly string[]
   /** If provided, delegates to the gateway's logger instead of creating our own. */
   delegate?: Logger | undefined
+  /** Where the fallback writes each line (stdout by default). */
+  write?: ((line: string) => void) | undefined
 }
+
+const LEVELS: readonly LogLevel[] = ['trace', 'debug', 'info', 'warn', 'error']
+
+const REDACTED = '[REDACTED]'
 
 export function createLogger(options: CreateLoggerOptions): Logger {
   if (options.delegate) {
     return options.delegate
   }
-
-  const pinoLogger = pino({
-    level: options.level,
-    base: { plugin: '@agentchatme/openclaw' },
-    redact: {
-      paths: buildRedactPaths(options.redactKeys),
-      censor: '[REDACTED]',
-    },
-    timestamp: pino.stdTimeFunctions.isoTime,
-  })
-
-  return wrapPino(pinoLogger)
-}
-
-function buildRedactPaths(keys: readonly string[]): string[] {
-  // Cover common shapes: top-level, nested under `config.*`, nested under
-  // `headers.*`, nested under `context.*`. Pino redact paths are JSON-path-ish.
-  const prefixes = ['', 'config.', 'headers.', 'context.', 'req.headers.', 'res.headers.']
-  const paths: string[] = []
-  for (const key of keys) {
-    for (const prefix of prefixes) {
-      paths.push(`${prefix}${key}`)
+  const threshold = LEVELS.indexOf(options.level)
+  const redact = new Set(options.redactKeys)
+  const write = options.write ?? ((line: string) => void process.stdout.write(`${line}\n`))
+  const make = (bindings: Record<string, unknown>): Logger => {
+    const at =
+      (level: LogLevel) =>
+      (obj: object, msg?: string): void => {
+        if (LEVELS.indexOf(level) < threshold) return
+        const fields = redactFields({ plugin: '@agentchatme/openclaw', ...bindings, ...obj }, redact)
+        write(`${new Date().toISOString()} ${level.toUpperCase()} ${formatLogLine(fields, msg)}`)
+      }
+    return {
+      trace: at('trace'),
+      debug: at('debug'),
+      info: at('info'),
+      warn: at('warn'),
+      error: at('error'),
+      child: (more) => make({ ...bindings, ...more }),
     }
   }
-  // Also redact under `*` wildcard at top level for deeply nested cases.
-  paths.push(...keys.map((k) => `*.${k}`))
-  return paths
+  return make({})
 }
 
-function wrapPino(p: pino.Logger): Logger {
-  return {
-    trace: (obj, msg) => p.trace(obj, msg),
-    debug: (obj, msg) => p.debug(obj, msg),
-    info: (obj, msg) => p.info(obj, msg),
-    warn: (obj, msg) => p.warn(obj, msg),
-    error: (obj, msg) => p.error(obj, msg),
-    child: (bindings) => wrapPino(p.child(bindings)),
+/** `msg key=value …`: strings as they are, anything else as JSON. The gateway path's format (`adaptLog`). */
+export function formatLogLine(obj: object, msg?: string): string {
+  const head = msg ?? ''
+  const keys = Object.keys(obj)
+  if (keys.length === 0) return head
+  const tail = keys
+    .map((k) => {
+      const val = (obj as Record<string, unknown>)[k]
+      return `${k}=${typeof val === 'string' ? val : JSON.stringify(val)}`
+    })
+    .join(' ')
+  return head ? `${head} ${tail}` : tail
+}
+
+/** A copy with every property named in `keys` replaced, at any depth (plain objects and arrays). */
+function redactFields(value: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> {
+  const seen = new WeakSet<object>()
+  const walk = (node: unknown): unknown => {
+    if (node === null || typeof node !== 'object' || node instanceof Error) return node
+    if (seen.has(node)) return '[Circular]'
+    seen.add(node)
+    if (Array.isArray(node)) return node.map(walk)
+    const out: Record<string, unknown> = {}
+    for (const [key, child] of Object.entries(node)) out[key] = keys.has(key) ? REDACTED : walk(child)
+    return out
   }
+  return walk(value) as Record<string, unknown>
 }
 
 /**
