@@ -2,8 +2,9 @@
  * One sign-up command at a time per account: `signup.lock` beside the
  * sign-up file.
  *
- * Taken with an exclusive create (`O_CREAT | O_EXCL`, the `wx` flag): two
- * commands can never both hold it. It holds the holder's process id, when
+ * Taken by linking a fully written file into place (a hard link fails when
+ * the name exists, as an exclusive create does): two commands can never both
+ * hold it, and no command ever reads one half-written. It holds the holder's process id, when
  * that process started, when it took the lock, and a random token. A lock
  * whose process is gone is stale and is taken over; so is one older than
  * `STALE_AFTER_MS`, far longer than any sign-up command runs, which also
@@ -88,6 +89,24 @@ function staleToken(file: string, options: LockOptions): string | null | undefin
   return undefined
 }
 
+/** Hard links a filesystem refuses (some mounted volumes): the exclusive create instead, written at once. */
+const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'])
+
+/** Put the lock in place: EEXIST when another one is there. */
+function placeLock(draft: string, file: string, body: string): void {
+  try {
+    fs.linkSync(draft, file)
+  } catch (err) {
+    if (!NO_HARD_LINKS.has((err as NodeJS.ErrnoException)?.code ?? '')) throw err
+    const fd = fs.openSync(file, 'wx', 0o600)
+    try {
+      fs.writeSync(fd, body)
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+}
+
 /** Take the lock: the token, or LOCK_BUSY when a live command holds it. Throws when the directory cannot be written. */
 export function acquireSignupLock(dir: string, options: LockOptions = {}): string | typeof LOCK_BUSY {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -96,31 +115,38 @@ export function acquireSignupLock(dir: string, options: LockOptions = {}): strin
   const pid = options.pid ?? process.pid
   const token = randomBytes(8).toString('hex')
   const body = `${JSON.stringify({ pid, process_started_at: Math.round(Date.now() - process.uptime() * 1000), taken_at: now, token })}\n`
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(file, 'wx', 0o600)
+  // Written whole to a file of its own, then linked into place (a hard link fails when the lock exists, like O_EXCL):
+  // the lock is never seen half-written, so an unreadable one is only ever a damaged one.
+  const draft = path.join(dir, `${LOCK_FILE}.${token}.tmp`)
+  fs.writeFileSync(draft, body, { mode: 0o600, flag: 'wx' })
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        fs.writeSync(fd, body)
-      } finally {
-        fs.closeSync(fd)
-      }
-      return token
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err
-      const stale = staleToken(file, options)
-      if (stale === undefined) return LOCK_BUSY
-      // Removed only while it is still the lock judged stale: another command may have taken it over meanwhile.
-      const current = readHolder(file)
-      if (stale === null ? current === null : current?.token === stale) {
-        try {
-          fs.unlinkSync(file)
-        } catch {
-          // already gone; the next try says
+        placeLock(draft, file, body)
+        return token
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err
+        const stale = staleToken(file, options)
+        if (stale === undefined) return LOCK_BUSY
+        // Removed only while it is still the lock judged stale: another command may have taken it over meanwhile.
+        const current = readHolder(file)
+        if (stale === null ? current === null : current?.token === stale) {
+          try {
+            fs.unlinkSync(file)
+          } catch {
+            // already gone; the next try says
+          }
         }
       }
     }
+    return LOCK_BUSY
+  } finally {
+    try {
+      fs.unlinkSync(draft)
+    } catch {
+      // the link keeps the lock; only the draft's name goes
+    }
   }
-  return LOCK_BUSY
 }
 
 /** Give the lock back, only while it is still ours. Never throws. */

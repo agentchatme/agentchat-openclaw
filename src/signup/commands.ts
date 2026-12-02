@@ -69,6 +69,7 @@ import {
   describeMcpOutcome,
   formatPlacement,
   placeIntegration,
+  readApiKeyFromDotEnv,
   resolvePlacementAgentId,
   storeAccountKey,
   type PlacementStep,
@@ -745,11 +746,13 @@ async function finishWithKey(
   const { apiKey, handle, apiBase, kind } = params
   let keyFile: string | undefined
   let keyFileProblem: string | undefined
-  let firstPlacement = false
+  // .env holds this key before the config write (placed now, or by a run that stopped before the config took it):
+  // a gateway that reads .env with the config can take it up with no restart. Another key there (a recovery) it cannot.
+  let dotenvHoldsKey = false
   try {
     const stored = storeAccountKey(accountId, apiKey, { dotenv: 'if-absent', stateDir })
     keyFile = stored.file
-    firstPlacement = stored.dotenv?.changed === true
+    dotenvHoldsKey = stored.dotenv?.changed === true || readApiKeyFromDotEnv(stateDir) === apiKey
   } catch (err) {
     keyFileProblem = errorText(err)
   }
@@ -807,7 +810,7 @@ async function finishWithKey(
     : `The key could not be written to its key file (${keyFileProblem ?? 'unknown error'}), so openclaw.json holds it for now: run \`${openclawCommand('doctor --fix')}\` once ${stateDir} is writable.`
   // A first key, with a gateway that read this config and .env right before the write, reaches the hosted tools when the gateway
   // takes the change up: wait for that before asking for a restart.
-  const next = await nextAfterPlacement(host, runtime, apiKey, steps, tools.outcome, firstPlacement && route === 'gateway')
+  const next = await nextAfterPlacement(host, runtime, apiKey, steps, tools.outcome, dotenvHoldsKey && route === 'gateway')
   return report(0, [...params.lines, headline, keyLine, ...formatPlacement(steps), ownProcess, params.after ?? null], next)
 }
 
@@ -864,13 +867,13 @@ async function nextAfterPlacement(
   if (tools === 'disabled') return `mcp.servers.agentchat is disabled in openclaw.json: ask your person to enable it, then run \`${DOCTOR_COMMAND()}\`.`
   let gateway = await host.gatewayToolsKey()
   const sleep = host.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
-  // The gateway read this config right before the write: it takes the change up, or restarts itself to apply it.
-  let answering = 0
-  let away = 0
+  // The gateway read this config (and .env) right before the write: it takes the change up, or restarts itself to apply it.
+  // Waited on the clock, each poll's own time included: while it answers without the key, briefly; while it does not answer
+  // at all or not in time (restarting), up to a minute; a refusal or another config file says the same again, so not at all.
+  const started = nowOf(host)
   while (awaitPickup && !(gateway.answered && gateway.key === keyDigest(apiKey))) {
-    if (gateway.answered ? answering >= FIRST_KEY_PICKUP_MS : away >= GATEWAY_RESTART_WAIT_MS) break
-    if (gateway.answered) answering += PICKUP_POLL_MS
-    else away += PICKUP_POLL_MS
+    const waited = nowOf(host) - started
+    if (gateway.answered ? waited >= FIRST_KEY_PICKUP_MS : gateway.transient !== true || waited >= GATEWAY_RESTART_WAIT_MS) break
     await sleep(PICKUP_POLL_MS)
     gateway = await host.gatewayToolsKey()
   }

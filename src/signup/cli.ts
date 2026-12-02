@@ -46,7 +46,7 @@ import type { OpenClawConfig } from 'openclaw/plugin-sdk/channel-core'
 import { integrationStateDir } from '../integration/state.js'
 import { BUSY, doctor, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from './commands.js'
 import { LOCK_BUSY, withSignupLock } from './lock.js'
-import { askGatewayToolsKey, callGatewayRead, gatewayNoAnswer, type GatewayToolsKey } from '../binding/tools-key.js'
+import { askGatewayToolsKey, callGatewayRead, gatewayFailure, type GatewayToolsKey } from '../binding/tools-key.js'
 import { DOCTOR_COMMAND, RUN_AS_PRINTED, finishCommand } from './steps.js'
 
 /** The part of a Commander command these commands use (OpenClaw hands the plugin its own Commander). */
@@ -88,7 +88,7 @@ export function gatewayRunsConfig(remote: unknown, local: { readonly path: strin
   return true
 }
 
-export type GatewayOwner = { readonly state: 'ours' } | { readonly state: 'none' | 'other'; readonly reason: string }
+export type GatewayOwner = { readonly state: 'ours' } | { readonly state: 'none' | 'other'; readonly reason: string; readonly transient: boolean }
 
 /** How long a command waits for the running gateway's config read. */
 const OWNER_TIMEOUT_MS = 10_000
@@ -100,18 +100,23 @@ const OWNER_TIMEOUT_MS = 10_000
  */
 async function gatewayOwner(mutation: typeof import('openclaw/plugin-sdk/config-mutation'), cfg: OpenClawConfig): Promise<GatewayOwner> {
   if ((cfg as { gateway?: { mode?: unknown } }).gateway?.mode === 'remote') {
-    return { state: 'other', reason: 'this OpenClaw talks to a remote gateway, which does not run this config file' }
+    return { state: 'other', reason: 'this OpenClaw talks to a remote gateway, which does not run this config file', transient: false }
   }
   let remote: unknown
   try {
     remote = await callGatewayRead('config.get', {}, OWNER_TIMEOUT_MS)
   } catch (err) {
-    return { state: 'none', reason: gatewayNoAnswer(err) }
+    return { state: 'none', ...gatewayFailure(err) }
   }
   const { snapshot } = await mutation.readConfigFileSnapshotForWrite()
   return gatewayRunsConfig(remote, { path: snapshot.path, hash: snapshot.hash })
     ? { state: 'ours' }
-    : { state: 'other', reason: 'the gateway that answered runs another config file (another profile on the same port)' }
+    : {
+        state: 'other',
+        // All that is known: it names another file (another profile, or this state dir mounted elsewhere in a container).
+        reason: 'the gateway that answered names another config file than this command, so whether it runs this config cannot be told',
+        transient: false,
+      }
 }
 
 /** The host the commands run with in OpenClaw's CLI. */
@@ -141,7 +146,7 @@ export function cliHost(accountId: string, config: () => OpenClawConfig | undefi
     },
     async gatewayToolsKey(): Promise<GatewayToolsKey> {
       if (owner?.state !== 'ours') owner = await gatewayOwner(await import('openclaw/plugin-sdk/config-mutation'), (config() ?? {}) as OpenClawConfig)
-      if (owner.state !== 'ours') return { answered: false, reason: owner.reason }
+      if (owner.state !== 'ours') return { answered: false, reason: owner.reason, transient: owner.transient }
       return askGatewayToolsKey()
     },
     // Loaded only for a restart step (the CLI runs plugin commands without the plugin runtime, which carries it).

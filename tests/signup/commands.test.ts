@@ -126,8 +126,11 @@ const baseCfg = () => applyAgentchatAccountPatch({ agents: { defaults: { workspa
 /** A gateway running with no AgentChat key (the default), with `key`, or one that does not answer. */
 const gatewayWith = (key: string | null): GatewayToolsKey => ({ answered: true, key: key === null ? null : keyDigest(key) })
 
-function host(options: { cfg?: Record<string, unknown>; fetch?: typeof fetch; now?: () => number; busy?: boolean; gateway?: GatewayToolsKey | (() => GatewayToolsKey); failWrite?: Error; route?: 'gateway' | 'file' } = {}) {
+function host(options: { cfg?: Record<string, unknown>; fetch?: typeof fetch; now?: () => number; busy?: boolean; gateway?: GatewayToolsKey | (() => GatewayToolsKey); failWrite?: Error; route?: 'gateway' | 'file'; pollMs?: number } = {}) {
   let cfg: Record<string, unknown> = options.cfg ?? baseCfg()
+  // A clock the waits move: each sleep, and each gateway poll's own time (`pollMs`).
+  let elapsed = 0
+  const base = Date.now()
   const writes: Array<Record<string, unknown>> = []
   const asked: number[] = []
   const h: SignupHost = {
@@ -145,13 +148,16 @@ function host(options: { cfg?: Record<string, unknown>; fetch?: typeof fetch; no
     },
     lock: async (fn) => (options.busy ? BUSY : fn()),
     gatewayToolsKey: async () => {
-      asked.push(Date.now())
+      asked.push(elapsed)
+      elapsed += options.pollMs ?? 0
       const gateway = options.gateway ?? gatewayWith(null)
       return typeof gateway === 'function' ? gateway() : gateway
     },
-    sleep: async () => undefined,
+    sleep: async (ms: number) => {
+      elapsed += ms
+    },
     ...(options.fetch ? { fetch: options.fetch } : {}),
-    ...(options.now ? { now: options.now } : {}),
+    now: () => (options.now?.() ?? base) + elapsed,
   }
   return { host: h, cfg: () => cfg, writes, asked }
 }
@@ -451,7 +457,7 @@ describe('register --code', () => {
 
   it('a first key, and the gateway restarts itself to apply the change (2026.6.10 for a channels change): the wait covers the restart, then nothing is left', async () => {
     const seen: string[] = []
-    const away: GatewayToolsKey = { answered: false, reason: 'no gateway answered' }
+    const away: GatewayToolsKey = { answered: false, reason: 'no gateway answered', transient: true }
     // Answers once with the old state, is gone while it restarts (20 polls), then answers with the key.
     const answers = [gatewayWith(null), ...Array.from({ length: 20 }, () => away), gatewayWith(KEY)]
     const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
@@ -469,12 +475,47 @@ describe('register --code', () => {
   it('a gateway that goes away during the wait and does not come back within a minute: cannot be told, never a guess', async () => {
     const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
     let calls = 0
-    const h = host({ fetch: api.fetch, gateway: () => (++calls === 1 ? gatewayWith(null) : { answered: false, reason: 'no gateway answered' }) })
+    const h = host({ fetch: api.fetch, gateway: () => (++calls === 1 ? gatewayWith(null) : { answered: false, reason: 'no gateway answered', transient: true }) })
     await startRegister(api.fetch, {}, h)
     const result = await submitCode(h.host, 'register', '123456')
     expect(result.next).toBe(restartStep({ unsure: 'no gateway answered' }))
-    // One answer, then a poll a second for the minute it may take to restart.
-    expect(calls).toBe(1 + GATEWAY_RESTART_WAIT_MS / 1_000 + 1)
+    // One answer, then a poll a second until a minute has passed on the clock.
+    expect(calls).toBe(1 + GATEWAY_RESTART_WAIT_MS / 1_000)
+  })
+
+  it('a gateway that refuses the same way each time (no plugin release, pairing, credentials, another config): no waiting, the step at once', async () => {
+    for (const reason of ['it runs without this release of the AgentChat plugin', 'it did not let this command ask (device pairing)', 'the gateway that answered names another config file than this command, so whether it runs this config cannot be told']) {
+      fs.rmSync(dotEnvPath(), { force: true })
+      const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+      let calls = 0
+      const h = host({ fetch: api.fetch, gateway: () => (++calls, { answered: false, reason, transient: false }) })
+      await startRegister(api.fetch, {}, h)
+      const result = await submitCode(h.host, 'register', '123456')
+      expect(result.next).toBe(restartStep({ unsure: reason }))
+      expect(calls).toBe(1)
+    }
+  })
+
+  it('a gateway that takes each poll’s full timeout: the minute is on the clock, polls included (no six-minute wait)', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    let calls = 0
+    const h = host({ fetch: api.fetch, pollMs: 5_000, gateway: () => (++calls, { answered: false, reason: 'it did not answer in time', transient: true }) })
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.next).toBe(restartStep({ unsure: 'it did not answer in time' }))
+    // 5 s a poll plus 1 s between: about ten polls in the minute, not sixty.
+    expect(calls).toBeLessThanOrEqual(11)
+  })
+
+  it('a key whose .env line is already there (a login after a stop before the config): the gateway gets the same wait to take it up', async () => {
+    fs.writeFileSync(dotEnvPath(), `AGENTCHAT_API_KEY=${KEY}\n`, { mode: 0o600 })
+    const keyFile = writeKeyFile('again.key', `${KEY}\n`)
+    const api = server([me('ada-research')])
+    let calls = 0
+    const h = host({ fetch: api.fetch, gateway: () => (++calls < 3 ? gatewayWith(null) : gatewayWith(KEY)) })
+    const result = await login(h.host, keyFile)
+    expect(result.next).toBe(NOTHING_LEFT)
+    expect(calls).toBe(3)
   })
 
   it('a first key written to the file (no gateway took the write): no waiting for a pickup, the restart is the step', async () => {

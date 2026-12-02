@@ -139,6 +139,16 @@ describe('the sign-up lock', () => {
     expect(fs.existsSync(lockFile())).toBe(false)
   })
 
+  it('the lock is put in place whole (written first, then linked): no draft is left behind, and a damaged lock is the only unreadable one', () => {
+    const token = acquireSignupLock(dir())
+    expect(token).not.toBe(LOCK_BUSY)
+    expect(JSON.parse(fs.readFileSync(lockFile(), 'utf8')).token).toBe(token)
+    expect(fs.readdirSync(dir()).filter((name) => name.endsWith('.tmp'))).toEqual([])
+    expect(acquireSignupLock(dir(), { pid: 424_243, alive: () => true })).toBe(LOCK_BUSY)
+    expect(fs.readdirSync(dir()).filter((name) => name.endsWith('.tmp'))).toEqual([])
+    releaseSignupLock(dir(), token as string)
+  })
+
   it('a lock naming this very process id was left by an earlier process given the same id (a container CLI): taken over at once', () => {
     fs.mkdirSync(dir(), { recursive: true })
     fs.writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, process_started_at: 1, taken_at: Date.now(), token: 'killed-command' }), { mode: 0o600 })

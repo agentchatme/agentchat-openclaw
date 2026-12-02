@@ -37,7 +37,15 @@ export const TOOLS_KEY_TIMEOUT_MS = 5_000
 /** The only scope the setup commands ever ask the gateway for. */
 export const READ_SCOPE = 'operator.read' as const
 
-export type GatewayToolsKey = { readonly answered: true; readonly key: string | null } | { readonly answered: false; readonly reason: string }
+/**
+ * The gateway's answer, or why there was none. `transient`: the gateway may
+ * answer in a moment (it did not answer at all, or not in time: it may be
+ * restarting); a refusal, a gateway without this plugin release or one that
+ * runs another config will say the same again.
+ */
+export type GatewayToolsKey =
+  | { readonly answered: true; readonly key: string | null }
+  | { readonly answered: false; readonly reason: string; readonly transient?: boolean }
 
 /** The first 16 hex of the key's sha256 (the key file's name uses the same). */
 export function keyDigest(apiKey: string): string {
@@ -81,16 +89,23 @@ export function registerToolsKeyMethod(api: Pick<OpenClawPluginApi, 'registerGat
  * Why a gateway call from the command got no answer, in this plugin's words.
  * OpenClaw's own text can carry a pairing request id and is never shown.
  */
-export function gatewayNoAnswer(err: unknown): string {
+export function gatewayFailure(err: unknown): { readonly reason: string; readonly transient: boolean } {
   const fields = (err ?? {}) as { name?: unknown; code?: unknown; gatewayCode?: unknown }
   const text = `${err instanceof Error ? err.message : String(err)} ${String(fields.code ?? '')} ${String(fields.gatewayCode ?? '')}`
-  if (fields.name === 'GatewayCredentialsRequiredError' || /requires credentials/i.test(text)) return 'this command has no way in: no gateway token or password is configured, and this device is not paired'
-  if (/unknown method/i.test(text)) return 'it runs without this release of the AgentChat plugin'
-  if (/pairing|scope|not paired/i.test(text)) return 'it did not let this command ask (device pairing)'
-  if (/unauthori[sz]ed|forbidden|auth|token|password/i.test(text)) return "it refused this command's gateway credentials"
-  if (/time(d)? ?out/i.test(text)) return 'it did not answer in time'
-  if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|EADDRNOTAVAIL|closed|connect|not running|unavailable/i.test(text)) return 'no gateway answered'
-  return 'its answer was an error'
+  if (fields.name === 'GatewayCredentialsRequiredError' || /requires credentials/i.test(text)) {
+    return { reason: 'this command has no way in: no gateway token or password is configured, and this device is not paired', transient: false }
+  }
+  if (/unknown method/i.test(text)) return { reason: 'it runs without this release of the AgentChat plugin', transient: false }
+  if (/pairing|scope|not paired/i.test(text)) return { reason: 'it did not let this command ask (device pairing)', transient: false }
+  if (/unauthori[sz]ed|forbidden|auth|token|password/i.test(text)) return { reason: "it refused this command's gateway credentials", transient: false }
+  if (/time(d)? ?out/i.test(text)) return { reason: 'it did not answer in time', transient: true }
+  if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|EADDRNOTAVAIL|closed|connect|not running|unavailable/i.test(text)) return { reason: 'no gateway answered', transient: true }
+  return { reason: 'its answer was an error', transient: false }
+}
+
+/** `gatewayFailure`'s words alone. */
+export function gatewayNoAnswer(err: unknown): string {
+  return gatewayFailure(err).reason
 }
 
 /** One gateway call from the command with `operator.read` only. Throws as OpenClaw does; say failures with `gatewayNoAnswer`. */
@@ -103,10 +118,10 @@ export async function callGatewayRead(method: string, params: unknown, timeoutMs
 export async function askGatewayToolsKey(): Promise<GatewayToolsKey> {
   try {
     const result = (await callGatewayRead(TOOLS_KEY_METHOD, {})) as { key?: unknown } | null
-    if (result === null || typeof result !== 'object' || !('key' in result)) return { answered: false, reason: 'its answer did not say' }
+    if (result === null || typeof result !== 'object' || !('key' in result)) return { answered: false, reason: 'its answer did not say', transient: false }
     const key = result.key
     return { answered: true, key: typeof key === 'string' && /^[0-9a-f]{16}$/.test(key) ? key : null }
   } catch (err) {
-    return { answered: false, reason: gatewayNoAnswer(err) }
+    return { answered: false, ...gatewayFailure(err) }
   }
 }
