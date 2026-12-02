@@ -28,11 +28,19 @@ name: OpenClaw latest
 # need OpenClaw's zod in the tree first: when that step fails (OpenClaw left
 # the plugin's zod range), it is the red step, and they are skipped.
 #
-# Alerting: a red scheduled run opens one issue, or comments on the open one,
-# and the next green scheduled run closes it (.github/scripts/nightly-issue.sh,
-# with the workflow's token; no secret). A dispatch reports only with
-# report_issue, to its own "dispatch test" issue, so it never closes the real
-# one. Pull requests and pushes report on the commit, not in an issue.
+# Legs. Pull requests and pushes test `latest`. The scheduled run also tests
+# `beta`, OpenClaw's next release, whenever npm's `beta` tag is ahead of
+# `latest`: a red beta leg is the warning before users get that release. When
+# beta is not ahead (it was released, or the tag lags), the beta leg is left
+# out. A dispatch tests the one dist-tag or version it is given.
+#
+# Alerting: per leg, a red scheduled run opens one issue, or comments on the
+# open one, and the next green scheduled run of that leg closes it; a beta
+# leg left out closes the beta issue, saying why (.github/scripts/nightly-issue.sh,
+# with the workflow's token; no secret). Each leg has its own issue, so a
+# beta-only break never merges with the latest one. A dispatch reports only
+# with report_issue, to its own "dispatch test" issue, so it never closes the
+# real ones. Pull requests and pushes report on the commit, not in an issue.
 
 on:
   pull_request:
@@ -65,12 +73,100 @@ permissions:
   contents: read
 
 jobs:
+  legs:
+    name: Resolve the OpenClaw releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.legs.outputs.matrix }}
+      not_run: ${{ steps.legs.outputs.not_run }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # Each leg carries the exact version it tests, so the leg and the report
+      # name the same release. A spec that does not resolve still becomes a
+      # leg, with no version: that leg fails at its first step, so the night is
+      # red rather than empty.
+      - name: The releases to test
+        id: legs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED: ${{ inputs.openclaw }}
+        run: |
+          set -euo pipefail
+          # A registry hiccup is not a red run: three tries, 10 s apart.
+          view() {
+            local out
+            for attempt in 1 2 3; do
+              if out="$(npm view "$@")"; then printf '%s' "${out}"; return 0; fi
+              echo "npm view $* failed (attempt ${attempt})" >&2
+              sleep 10
+            done
+            return 1
+          }
+          resolve() {
+            local version
+            version="$(view "openclaw@$1" version)" || version=""
+            if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::warning::openclaw@$1 did not resolve to one version" >&2
+              version=""
+            fi
+            printf '%s' "${version}"
+          }
+          legs='[]'
+          not_run='{}'
+          add() { legs="$(jq -c --arg spec "$1" --arg version "$2" '. + [{spec: $spec, version: $version}]' <<< "${legs}")"; }
+          if [[ "${EVENT_NAME}" == workflow_dispatch ]]; then
+            # The raw input is never echoed: it could carry a workflow command.
+            if [[ ! "${REQUESTED}" =~ ^[A-Za-z0-9][A-Za-z0-9.+-]*$ ]]; then
+              echo "::error::the openclaw input is not a dist-tag or version"
+              exit 1
+            fi
+            add "${REQUESTED}" "$(resolve "${REQUESTED}")"
+          else
+            latest="$(resolve latest)"
+            add latest "${latest}"
+            if [[ "${EVENT_NAME}" == schedule ]]; then
+              beta="$(resolve beta)"
+              # Left out only when beta is surely not ahead: an unresolved tag,
+              # or a comparison that fails, keeps the leg (it then shows red),
+              # so a lookup hiccup never closes the beta issue. SemVer
+              # precedence, in node: no download that could fail.
+              ahead=0
+              if [[ -n "${beta}" && -n "${latest}" ]]; then
+                node -e '
+                  const parse = (v) => { const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(v); if (!m) process.exit(2); return { core: m.slice(1, 4).map(Number), pre: m[4] ? m[4].split(".") : [] } };
+                  const [b, l] = [parse(process.argv[1]), parse(process.argv[2])];
+                  const cmp = (x, y) => { const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y); return nx && ny ? Number(x) - Number(y) : nx ? -1 : ny ? 1 : x < y ? -1 : x > y ? 1 : 0 };
+                  let d = 0;
+                  for (let i = 0; i < 3 && d === 0; i += 1) d = b.core[i] - l.core[i];
+                  if (d === 0) d = !b.pre.length && !l.pre.length ? 0 : !b.pre.length ? 1 : !l.pre.length ? -1 : 0;
+                  for (let i = 0; d === 0 && b.pre.length && i < Math.max(b.pre.length, l.pre.length); i += 1) d = i >= b.pre.length ? -1 : i >= l.pre.length ? 1 : cmp(b.pre[i], l.pre[i]);
+                  process.exit(d > 0 ? 0 : 1);
+                ' "${beta}" "${latest}" || ahead=$?
+              fi
+              if [[ -z "${beta}" || -z "${latest}" || "${ahead}" != 1 ]]; then
+                add beta "${beta}"
+              else
+                not_run="$(jq -c --arg why "npm's beta tag (${beta}) is not ahead of latest (${latest})" '. + {beta: $why}' <<< "${not_run}")"
+              fi
+            fi
+          fi
+          jq -r '.[] | "openclaw@\(.spec): \(if .version == "" then "unresolved" else .version end)"' <<< "${legs}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          jq -r 'to_entries[] | "openclaw@\(.key): not tested (\(.value))"' <<< "${not_run}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          echo "matrix=$(jq -c '{include: .}' <<< "${legs}")" >> "${GITHUB_OUTPUT}"
+          echo "not_run=${not_run}" >> "${GITHUB_OUTPUT}"
+
   openclaw-latest:
-    name: openclaw@${{ inputs.openclaw || 'latest' }}
+    name: openclaw@${{ matrix.spec }}
+    needs: legs
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    outputs:
-      version: ${{ steps.openclaw.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.legs.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -88,12 +184,12 @@ jobs:
       - name: Resolve the OpenClaw release
         id: openclaw
         env:
-          SPEC: ${{ inputs.openclaw || 'latest' }}
+          SPEC: ${{ matrix.spec }}
+          VERSION: ${{ matrix.version }}
         run: |
           set -euo pipefail
-          # The raw input is never echoed: it could carry a workflow command.
-          if [[ ! "${SPEC}" =~ ^[A-Za-z0-9][A-Za-z0-9.+-]*$ ]]; then
-            echo "::error::the openclaw input is not a dist-tag or version"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::openclaw@${SPEC} did not resolve to one version (see the job Resolve the OpenClaw releases)"
             exit 1
           fi
           # A registry hiccup is not a red run: three tries, 10 s apart.
@@ -106,11 +202,6 @@ jobs:
             done
             return 1
           }
-          VERSION="$(view "openclaw@${SPEC}" version)"
-          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::openclaw@${SPEC} did not resolve to one version"
-            exit 1
-          fi
           ENGINES="$(view "openclaw@${VERSION}" engines.node)"
           NODE="$(node --version)"
           echo "OpenClaw ${VERSION} (openclaw@${SPEC}; engines.node: ${ENGINES}) on Node ${NODE}" | tee -a "${GITHUB_STEP_SUMMARY}"
@@ -199,8 +290,8 @@ jobs:
         run: pnpm run build
 
   report:
-    name: Open, update or close the nightly issue
-    needs: openclaw-latest
+    name: Open, update or close the nightly issues
+    needs: [legs, openclaw-latest]
     # Also after a failed or timed-out job; never for a run that was itself
     # cancelled (a newer run in the concurrency group superseded it).
     if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.report_issue) }}
@@ -223,7 +314,11 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          JOB_RESULT: ${{ needs.openclaw-latest.result }}
-          OPENCLAW_SPEC: ${{ inputs.openclaw || 'latest' }}
-          OPENCLAW_VERSION: ${{ needs.openclaw-latest.outputs.version }}
+          # The legs that report, whatever the legs job managed: on a schedule
+          # both, so a night whose legs job failed still turns both issues red.
+          TRACKED: ${{ github.event_name == 'schedule' && 'latest beta' || inputs.openclaw }}
+          LEGS_RESULT: ${{ needs.legs.result }}
+          SUITE_RESULT: ${{ needs.openclaw-latest.result }}
+          MATRIX: ${{ needs.legs.outputs.matrix }}
+          NOT_RUN: ${{ needs.legs.outputs.not_run }}
         run: bash .github/scripts/nightly-issue.sh
