@@ -30,9 +30,9 @@ vi.mock('../../src/integration/texts.js', async (importOriginal) => {
   }
 })
 
-import { BUSY, GATEWAY_RESTART_WAIT_MS, doctor, doctorPreviewLines, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from '../../src/signup/commands.js'
-import { pendingPath, readPending } from '../../src/signup/pending.js'
-import { HANDLE_ADVICE, NOTHING_LEFT, RUN_AS_PRINTED, restartStep } from '../../src/signup/steps.js'
+import { BUSY, FIRST_KEY_PICKUP_MS, GATEWAY_RESTART_WAIT_MS, doctor, doctorPreviewLines, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from '../../src/signup/commands.js'
+import { dropPending, pendingPath, readPending } from '../../src/signup/pending.js'
+import { HANDLE_ADVICE, NOTHING_LEFT, RUN_AS_PRINTED, restartStep, selfRestartStep } from '../../src/signup/steps.js'
 import { applyAgentchatAccountPatch, readAgentchatConfigField } from '../../src/channel-account.js'
 import { readAgentchatApiKey } from '../../src/channel-key.js'
 import { apiKeyFilePathFor, resetTokenFileReadsForTest } from '../../src/credentials/key-file.js'
@@ -126,7 +126,7 @@ const baseCfg = () => applyAgentchatAccountPatch({ agents: { defaults: { workspa
 /** A gateway running with no AgentChat key (the default), with `key`, or one that does not answer. */
 const gatewayWith = (key: string | null): GatewayToolsKey => ({ answered: true, key: key === null ? null : keyDigest(key) })
 
-function host(options: { cfg?: Record<string, unknown>; fetch?: typeof fetch; now?: () => number; busy?: boolean; gateway?: GatewayToolsKey | (() => GatewayToolsKey); failWrite?: Error; route?: 'gateway' | 'file'; pollMs?: number } = {}) {
+function host(options: { cfg?: Record<string, unknown>; fetch?: typeof fetch; now?: () => number; busy?: boolean; gateway?: GatewayToolsKey | (() => GatewayToolsKey); failWrite?: Error; route?: 'gateway' | 'file'; pollMs?: number; openclawVersion?: string } = {}) {
   let cfg: Record<string, unknown> = options.cfg ?? baseCfg()
   // A clock the waits move: each sleep, and each gateway poll's own time (`pollMs`).
   let elapsed = 0
@@ -158,6 +158,7 @@ function host(options: { cfg?: Record<string, unknown>; fetch?: typeof fetch; no
     },
     ...(options.fetch ? { fetch: options.fetch } : {}),
     now: () => (options.now?.() ?? base) + elapsed,
+    ...(options.openclawVersion !== undefined ? { openclawVersion: async () => options.openclawVersion } : {}),
   }
   return { host: h, cfg: () => cfg, writes, asked }
 }
@@ -457,7 +458,7 @@ describe('register --code', () => {
 
   it('a first key, and the gateway restarts itself to apply the change (2026.6.10 for a channels change): the wait covers the restart, then nothing is left', async () => {
     const seen: string[] = []
-    const away: GatewayToolsKey = { answered: false, reason: 'no gateway answered', transient: true }
+    const away: GatewayToolsKey = { answered: false, reason: 'no gateway answered', retry: 'restart' }
     // Answers once with the old state, is gone while it restarts (20 polls), then answers with the key.
     const answers = [gatewayWith(null), ...Array.from({ length: 20 }, () => away), gatewayWith(KEY)]
     const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
@@ -475,7 +476,7 @@ describe('register --code', () => {
   it('a gateway that goes away during the wait and does not come back within a minute: cannot be told, never a guess', async () => {
     const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
     let calls = 0
-    const h = host({ fetch: api.fetch, gateway: () => (++calls === 1 ? gatewayWith(null) : { answered: false, reason: 'no gateway answered', transient: true }) })
+    const h = host({ fetch: api.fetch, gateway: () => (++calls === 1 ? gatewayWith(null) : { answered: false, reason: 'no gateway answered', retry: 'restart' }) })
     await startRegister(api.fetch, {}, h)
     const result = await submitCode(h.host, 'register', '123456')
     expect(result.next).toBe(restartStep({ unsure: 'no gateway answered' }))
@@ -484,11 +485,11 @@ describe('register --code', () => {
   })
 
   it('a gateway that refuses the same way each time (no plugin release, pairing, credentials, another config): no waiting, the step at once', async () => {
-    for (const reason of ['it runs without this release of the AgentChat plugin', 'it did not let this command ask (device pairing)', 'the gateway that answered names another config file than this command, so whether it runs this config cannot be told']) {
+    for (const reason of ['it did not let this command ask (device pairing)', "it refused this command's gateway credentials", 'the gateway that answered names another config file than this command, so whether it runs this config cannot be told']) {
       fs.rmSync(dotEnvPath(), { force: true })
       const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
       let calls = 0
-      const h = host({ fetch: api.fetch, gateway: () => (++calls, { answered: false, reason, transient: false }) })
+      const h = host({ fetch: api.fetch, gateway: () => (++calls, { answered: false, reason, retry: 'never' }) })
       await startRegister(api.fetch, {}, h)
       const result = await submitCode(h.host, 'register', '123456')
       expect(result.next).toBe(restartStep({ unsure: reason }))
@@ -496,15 +497,55 @@ describe('register --code', () => {
     }
   })
 
+  it('a gateway that does not know the question (its plugin runtime not loaded, or another release): a brief wait, then the step, never the minute', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    let calls = 0
+    const reason = "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)"
+    const h = host({ fetch: api.fetch, gateway: () => (++calls, { answered: false, reason, retry: 'brief' }) })
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.next).toBe(restartStep({ unsure: reason }))
+    expect(calls).toBe(1 + FIRST_KEY_PICKUP_MS / 1_000)
+  })
+
   it('a gateway that takes each poll’s full timeout: the minute is on the clock, polls included (no six-minute wait)', async () => {
     const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
     let calls = 0
-    const h = host({ fetch: api.fetch, pollMs: 5_000, gateway: () => (++calls, { answered: false, reason: 'it did not answer in time', transient: true }) })
+    const h = host({ fetch: api.fetch, pollMs: 5_000, gateway: () => (++calls, { answered: false, reason: 'it did not answer in time', retry: 'restart' }) })
     await startRegister(api.fetch, {}, h)
     const result = await submitCode(h.host, 'register', '123456')
     expect(result.next).toBe(restartStep({ unsure: 'it did not answer in time' }))
     // 5 s a poll plus 1 s between: about ten polls in the minute, not sixty.
     expect(calls).toBeLessThanOrEqual(11)
+  })
+
+  it('the first channel on a release that restarts its gateway for it (before 2026.9.5): the gateway restarts by itself once the turn ends — nothing to do but wait', async () => {
+    // No `channels` section yet (OpenClaw as onboarded, no chat channel): the write creates it.
+    const fresh = () => ({ agents: { defaults: { workspace } }, channels: undefined }) as unknown as Record<string, unknown>
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['2026.6.10', fresh(), selfRestartStep()],
+      ['2026.9.4', fresh(), selfRestartStep()],
+      // From 2026.9.5 a new channels section is taken up in place: if the tools still lack the key, it is the restart step.
+      ['2026.9.5', fresh(), restartStep({ openclawVersion: '2026.9.5' })],
+      ['2026.12.1', fresh(), restartStep({ openclawVersion: '2026.12.1' })],
+      // A config that already has a channel: the agentchat entry alone is taken up in place on any release.
+      ['2026.6.10', baseCfg(), restartStep({ openclawVersion: '2026.6.10', unsure: "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)" })],
+    ]
+    for (const [openclawVersion, cfg, next] of cases) {
+      dropPending('default')
+      fs.rmSync(dotEnvPath(), { force: true })
+      const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+      // In a chat turn 2026.6.10 defers its restart until the turn ends; until then it does not know the question
+      // (an unconfigured channel plugin's runtime is not loaded before 2026.8.1), or answers without the key.
+      const notLoaded: GatewayToolsKey = { answered: false, reason: "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)", retry: 'brief' }
+      const h = host({ cfg, fetch: api.fetch, openclawVersion, gateway: openclawVersion === '2026.6.10' ? notLoaded : gatewayWith(null) })
+      await startRegister(api.fetch, {}, h)
+      const result = await submitCode(h.host, 'register', '123456')
+      expect(result.next, openclawVersion).toBe(next)
+    }
+    expect(selfRestartStep()).toBe(
+      'nothing to do but wait. This OpenClaw restarts its gateway by itself to take up the first channel in its config, as soon as your current turn and any other running work have ended; the hosted AgentChat tools have the key after that. Tell your person; afterwards `openclaw agentchat doctor` says what is left.',
+    )
   })
 
   it('a key whose .env line is already there (a login after a stop before the config): the gateway gets the same wait to take it up', async () => {

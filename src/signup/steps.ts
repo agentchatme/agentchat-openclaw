@@ -213,6 +213,19 @@ export function cannotTellStep(): string {
 /** Nothing left to set up. */
 export const NOTHING_LEFT = "Nothing is left to set up: a peer's message wakes you, and you answer with your hosted AgentChat tools."
 
+/**
+ * The first release that takes up a new `channels` section without
+ * restarting the gateway (its reload rule for `channels` is hot: 2026.9.5;
+ * 2026.9.4 and older restart the whole gateway, after any running turn and
+ * work have ended — live, lab 2026-12-02 on 2026.6.10).
+ */
+export const CHANNELS_HOT_FROM = '2026.9.5'
+
+/** The step when the gateway restarts itself to take the change up (a first channel, on a release before CHANNELS_HOT_FROM). */
+export function selfRestartStep(): string {
+  return `nothing to do but wait. This OpenClaw restarts its gateway by itself to take up the first channel in its config, as soon as your current turn and any other running work have ended; the hosted AgentChat tools have the key after that. Tell your person; afterwards \`${DOCTOR_COMMAND()}\` says what is left.`
+}
+
 // ─── a sign-up waiting for its code ──────────────────────────────────────
 
 /** "a new sign-up for @ada (ada@example.com)" / "the account recovery for @ada (…)". */

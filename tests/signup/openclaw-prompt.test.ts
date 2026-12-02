@@ -25,7 +25,9 @@
  * `plugins.entries.agentchat.hooks.allowConversationAccess` is true or the
  * plugin declares `contracts.conversationAccess` and is approved. This
  * plugin declares none, so the config here grants it; 2026.6.10 runs the hook
- * without it.
+ * without it. Before 2026.8.1 the gateway loads an unconfigured channel
+ * plugin's setup entry only: the config here has `channels.agentchat`
+ * (its API base), so the plugin's runtime, and with it the hook, is loaded.
  */
 
 import fs from 'node:fs'

@@ -79,7 +79,7 @@ describe('asking the gateway which key its tools send', () => {
   it('a refusal is said in this plugin’s words: never OpenClaw’s text, never a request id', async () => {
     answer = () => PAIRING_ERROR
     const result = await askGatewayToolsKey()
-    expect(result).toEqual({ answered: false, reason: 'it did not let this command ask (device pairing)', transient: false })
+    expect(result).toEqual({ answered: false, reason: 'it did not let this command ask (device pairing)', retry: 'never' })
     expect(JSON.stringify(result)).not.toMatch(/requestId|4f3c2b1a|pairing required|scope upgrade/)
   })
 
@@ -87,7 +87,10 @@ describe('asking the gateway which key its tools send', () => {
     expect(gatewayNoAnswer(new Error('connect ECONNREFUSED 127.0.0.1:18789'))).toBe('no gateway answered')
     expect(gatewayNoAnswer(new Error('gateway closed (1006 abnormal closure): no close reason'))).toBe('no gateway answered')
     expect(gatewayNoAnswer(new Error('gateway timeout after 5000ms'))).toBe('it did not answer in time')
-    expect(gatewayNoAnswer(Object.assign(new Error('unknown method: agentchat.toolsKey'), { gatewayCode: 'INVALID_REQUEST' }))).toBe('it runs without this release of the AgentChat plugin')
+    // A gateway that does not know the question: another plugin release, or (before 2026.8.1) the plugin's runtime not loaded until set up.
+    expect(gatewayNoAnswer(Object.assign(new Error('unknown method: agentchat.toolsKey'), { gatewayCode: 'INVALID_REQUEST' }))).toBe(
+      "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)",
+    )
     expect(gatewayNoAnswer(new Error('unauthorized: gateway token mismatch'))).toBe("it refused this command's gateway credentials")
     // What OpenClaw throws before any connection when no gateway is set up here (no token, no paired device).
     const noCredentials = Object.assign(
@@ -121,7 +124,7 @@ describe('the config write', () => {
     const host = cliHost('default', () => ({}))
     expect(await host.config.write(() => undefined)).toBe('file')
     expect(writes).toHaveLength(1)
-    expect(await host.gatewayToolsKey()).toEqual({ answered: false, reason: 'no gateway answered', transient: true })
+    expect(await host.gatewayToolsKey()).toEqual({ answered: false, reason: 'no gateway answered', retry: 'restart' })
   })
 
   it('a remote gateway is never asked: it does not run this machine’s file', async () => {
@@ -138,7 +141,7 @@ describe('the config write', () => {
     expect(await host.config.write(() => undefined)).toBe('file')
     const asked = await host.gatewayToolsKey()
     expect(asked).toMatchObject({ answered: false })
-    expect(asked).toEqual({ answered: false, reason: 'the gateway that answered names another config file than this command, so whether it runs this config cannot be told', transient: false })
+    expect(asked).toEqual({ answered: false, reason: 'the gateway that answered names another config file than this command, so whether it runs this config cannot be told', retry: 'never' })
     expect(calls.some((call) => call.method === 'agentchat.toolsKey')).toBe(false)
   })
 
