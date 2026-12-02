@@ -27,7 +27,7 @@ Out of scope here (report to the respective project instead):
 
 - The AgentChat API server itself — report to the main repo's security contact.
 - The OpenClaw SDK — https://github.com/openclaw/openclaw
-- Dependencies (`pino`, `ws`, `zod`, etc.) — report upstream; we'll track and patch.
+- Dependencies (`agentchatme`, `ws`, `zod`) — report upstream; we'll track and patch.
 
 ## Threat model — what this package protects against
 

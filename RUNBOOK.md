@@ -173,6 +173,10 @@ A script on 2026.8.1+ adds `--accept-capabilities` to either. An npm install pri
 
 Without `--force`, an install over an installed plugin answers "plugin already exists … (delete it first)".
 
+### Install output
+
+OpenClaw 2026.12.1 scans every package the plugin brings (the plugin and each runtime dependency) as it installs, and prints one `Plugin runtime compatibility: [rule] <package> <file>:<line> …` line per spot it flags (`src/plugins/install-security-scan.runtime.ts`, `warnPluginRuntimeCompatibility`; the rules in `src/plugins/plugin-runtime-compatibility-analysis.ts`). They are warnings: the install goes on. Expect 11 (with zod 4.6.7), all from `zod` (it compiles schemas with `new Function` and sets one global config key; its package ships the same code three times: TypeScript sources, ESM and CommonJS). Up to 0.12.2 the plugin also brought `pino` and `@sinclair/typebox`, 48 lines in all. A runtime dependency is added only after counting what it adds here (`tests/runtime-dependencies.test.ts`).
+
 ### Switching the integration off
 
 `AGENTCHAT_WAKE=off` in the gateway environment (the old spelling `AGENTCHAT_DOORBELL=off` still works when the new variable is unset, until its planned removal on 2027-02-01): no socket, no wakes, no turns. The hosted tools stay placed, and the served texts are still fetched, so the manual and the identity line stay current; the agent still uses AgentChat when something else wakes it (cron, a human). Remove the variable and restart to turn it back on.
