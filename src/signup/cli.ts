@@ -24,9 +24,10 @@
  * a variable it has (2026.12.1 `src/config/io.snapshot.ts:101`,
  * `src/infra/dotenv.ts`). A first key's `.env` line, written before, is then
  * in the gateway's environment when its watcher applies the new
- * `mcp.servers.agentchat`, so the hosted tools resolve it with no restart.
- * 2026.6.10 loads `.env` on its own reload as well. Either way the command
- * then asks the gateway which key its tools send, and says what it answered.
+ * `mcp.servers.agentchat`, so the hosted tools resolve it with no restart
+ * (2026.12.1 applies it in place; 2026.6.10 restarts itself for a `channels`
+ * change and reads `.env` as it starts). Either way the command then asks
+ * the gateway which key its tools send, and says what it answered.
  *
  * The commands that change the sign-up state hold the account's sign-up
  * lock (`./lock.ts`): a second one running at the same time is told so,

@@ -30,7 +30,7 @@ vi.mock('../../src/integration/texts.js', async (importOriginal) => {
   }
 })
 
-import { BUSY, doctor, doctorPreviewLines, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from '../../src/signup/commands.js'
+import { BUSY, GATEWAY_RESTART_WAIT_MS, doctor, doctorPreviewLines, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from '../../src/signup/commands.js'
 import { pendingPath, readPending } from '../../src/signup/pending.js'
 import { HANDLE_ADVICE, NOTHING_LEFT, RUN_AS_PRINTED, restartStep } from '../../src/signup/steps.js'
 import { applyAgentchatAccountPatch, readAgentchatConfigField } from '../../src/channel-account.js'
@@ -447,6 +447,34 @@ describe('register --code', () => {
     expect(dotenvAtWrite).toBe(KEY)
     expect(result.next).toBe(NOTHING_LEFT)
     expect(calls).toBe(3)
+  })
+
+  it('a first key, and the gateway restarts itself to apply the change (2026.6.10 for a channels change): the wait covers the restart, then nothing is left', async () => {
+    const seen: string[] = []
+    const away: GatewayToolsKey = { answered: false, reason: 'no gateway answered' }
+    // Answers once with the old state, is gone while it restarts (20 polls), then answers with the key.
+    const answers = [gatewayWith(null), ...Array.from({ length: 20 }, () => away), gatewayWith(KEY)]
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    const h = host({ fetch: api.fetch, gateway: () => {
+      const next = answers.shift() ?? gatewayWith(KEY)
+      seen.push(next.answered ? 'answered' : 'away')
+      return next
+    } })
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.next).toBe(NOTHING_LEFT)
+    expect(seen.filter((state) => state === 'away')).toHaveLength(20)
+  })
+
+  it('a gateway that goes away during the wait and does not come back within a minute: cannot be told, never a guess', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    let calls = 0
+    const h = host({ fetch: api.fetch, gateway: () => (++calls === 1 ? gatewayWith(null) : { answered: false, reason: 'no gateway answered' }) })
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.next).toBe(restartStep({ unsure: 'no gateway answered' }))
+    // One answer, then a poll a second for the minute it may take to restart.
+    expect(calls).toBe(1 + GATEWAY_RESTART_WAIT_MS / 1_000 + 1)
   })
 
   it('a first key written to the file (no gateway took the write): no waiting for a pickup, the restart is the step', async () => {

@@ -839,8 +839,14 @@ function notSaved(
   )
 }
 
-/** How long a command waits for a running gateway's hosted tools to take up a first key. */
+/** How long a command waits for a running gateway's hosted tools to take up a first key, while the gateway answers. */
 export const FIRST_KEY_PICKUP_MS = 10_000
+/**
+ * How long it waits while the gateway does not answer: restarting itself to
+ * apply the change (2026.6.10 restarts the whole process for a `channels`
+ * change; ready again 18 s later in the lab, 2026-12-02).
+ */
+export const GATEWAY_RESTART_WAIT_MS = 60_000
 const PICKUP_POLL_MS = 1_000
 
 /** The one step left once the key is saved: re-enable, a failed placement, the tools entry, the restart, or nothing. */
@@ -858,7 +864,13 @@ async function nextAfterPlacement(
   if (tools === 'disabled') return `mcp.servers.agentchat is disabled in openclaw.json: ask your person to enable it, then run \`${DOCTOR_COMMAND()}\`.`
   let gateway = await host.gatewayToolsKey()
   const sleep = host.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
-  for (let waited = 0; awaitPickup && gateway.answered && gateway.key !== keyDigest(apiKey) && waited < FIRST_KEY_PICKUP_MS; waited += PICKUP_POLL_MS) {
+  // The gateway read this config right before the write: it takes the change up, or restarts itself to apply it.
+  let answering = 0
+  let away = 0
+  while (awaitPickup && !(gateway.answered && gateway.key === keyDigest(apiKey))) {
+    if (gateway.answered ? answering >= FIRST_KEY_PICKUP_MS : away >= GATEWAY_RESTART_WAIT_MS) break
+    if (gateway.answered) answering += PICKUP_POLL_MS
+    else away += PICKUP_POLL_MS
     await sleep(PICKUP_POLL_MS)
     gateway = await host.gatewayToolsKey()
   }
