@@ -508,6 +508,34 @@ describe('register --code', () => {
     expect(calls).toBe(1 + FIRST_KEY_PICKUP_MS / 1_000)
   })
 
+  it('a gateway back from restarting itself that has not loaded its plugins yet still gets its few seconds, counted from its first answer', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    let calls = 0
+    // Restarting for 20 s (no answer), then up without the plugin's method for 3 s, then the key.
+    const h = host({
+      fetch: api.fetch,
+      gateway: () => {
+        calls += 1
+        if (calls <= 20) return { answered: false, reason: 'no gateway answered', retry: 'restart' }
+        if (calls <= 23) return { answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' }
+        return gatewayWith(KEY)
+      },
+    })
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.next).toBe(NOTHING_LEFT)
+  })
+
+  it('a key placed without the wait (no gateway that runs this config, or a key change), with a gateway on an earlier plugin release: the restart step, which loads the release too', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    let calls = 0
+    const h = host({ fetch: api.fetch, route: 'file', gateway: () => (++calls, { answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' }) })
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.next).toBe(restartStep({ unsure: UNKNOWN_QUESTION }))
+    expect(calls).toBe(1)
+  })
+
   it('a gateway that takes each poll’s full timeout: the minute is on the clock, polls included (no six-minute wait)', async () => {
     const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
     let calls = 0
@@ -1046,11 +1074,11 @@ describe('doctor', () => {
     const stale = await doctor(h.host)
     expect(stale.lines).toContain("– gateway: running, but it does not know this plugin's question yet (an earlier release of the AgentChat plugin, or not loaded yet), so whether its hosted tools have this key cannot be told")
     expect(stale.next).toBe(restartStep({ openclawVersion: '2026.12.1', earlierRelease: true }))
-    expect(stale.next).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. On this OpenClaw a release installed while the gateway runs is swapped in once no agent turn holds the plugin, so end your current turn without a reload or restart, and run `openclaw agentchat doctor` in your next turn\. If it still says this then, one gateway restart is left/)
+    expect(stale.next).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. On this OpenClaw a release installed while the gateway runs is swapped in once no agent turn holds the plugin, so end your current turn now, without a reload or restart, and run `openclaw agentchat doctor` in your next turn\. Only if it still says this then is one gateway restart left \(the gateway loads the installed release when it starts\)\. Then ask your person for it: /)
     expect(stale.next).not.toMatch(/pairing/)
     expect(stale.exit).toBe(0)
     // Where the swap was not seen, no claim about it: the next turn, then the restart.
-    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. End your current turn, and run `openclaw agentchat doctor` in your next turn\./)
+    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. End your current turn now, and run `openclaw agentchat doctor` in your next turn\./)
     expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).not.toMatch(/swapped/)
     // Once the gateway swaps the release in, its tools answer with the key: nothing left.
     gateway = gatewayWith(KEY)

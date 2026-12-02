@@ -107,13 +107,18 @@ export const UNKNOWN_QUESTION = "it does not answer this plugin's question (its 
 /**
  * Whether the gateway asked for `operator.admin`. `agentchat.toolsKey` needs
  * `operator.read` only, so a gateway that asks for admin does not know the
- * method: OpenClaw 2026.12.1 asks an unknown method for `operator.admin`
- * (`resolveScopedMethod(method) ?? 'operator.admin'`,
- * `src/gateway/method-scopes.ts`) and never says "unknown method" to a
- * caller without it. Seen in the lab (2026-12-02) while a gateway still ran
- * 0.12.2 after `plugins install --force` of 0.13.0 from the agent's own turn.
- * For this method only: a method that does need admin (`agentchat.release`)
- * means a device to approve.
+ * method: OpenClaw checks scopes before it looks for the handler, and asks a
+ * method it does not know for `operator.admin` (2026.12.1
+ * `src/gateway/method-scopes.ts`, `resolveScopedMethod(method) ??
+ * 'operator.admin'`: FORBIDDEN with `details.missingScope`; 2026.6.10 the
+ * same with `resolveRequiredOperatorScopeForMethod`: INVALID_REQUEST, the
+ * message only), so a caller without admin never hears "unknown method".
+ * Seen in the lab (2026-12-02) while a gateway still ran 0.12.2 after
+ * `plugins install --force` of 0.13.0 from the agent's own turn. Safe to read
+ * so only because the command's connection has just been answered
+ * `config.get` (`operator.read`) in `cliHost.gatewayToolsKey`; and for this
+ * method only: one that does need admin (`agentchat.release`) means a device
+ * to approve.
  */
 export function asksForAdmin(err: unknown): boolean {
   const details = ((err ?? {}) as { details?: { missingScope?: unknown } }).details

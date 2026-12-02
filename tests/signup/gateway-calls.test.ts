@@ -90,6 +90,12 @@ describe('asking the gateway which key its tools send', () => {
     // The structured form OpenClaw's gateway protocol also carries.
     answer = () => Object.assign(new Error('forbidden'), { gatewayCode: 'FORBIDDEN', details: { code: 'MISSING_SCOPE', missingScope: 'operator.admin', requiredScopes: ['operator.admin'] } })
     expect(await askGatewayToolsKey()).toEqual({ answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' })
+    // 2026.6.10, the floor: the same refusal as INVALID_REQUEST, the message only.
+    answer = () => Object.assign(new Error('missing scope: operator.admin'), { gatewayCode: 'INVALID_REQUEST' })
+    expect(await askGatewayToolsKey()).toEqual({ answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' })
+    // With edge-auth headers configured, OpenClaw's CLI appends a pairing hint to the message: still the method, not pairing.
+    answer = () => Object.assign(new Error('missing scope: operator.admin\nFix: this device is not paired with the gateway behind the edge proxy.'), { gatewayCode: 'FORBIDDEN' })
+    expect(await askGatewayToolsKey()).toEqual({ answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' })
     // The scope this method does need, refused: a device to approve, as before.
     answer = () => Object.assign(new Error('missing scope: operator.read'), { gatewayCode: 'FORBIDDEN' })
     expect(await askGatewayToolsKey()).toEqual({ answered: false, reason: 'it did not let this command ask (device pairing)', retry: 'never' })
