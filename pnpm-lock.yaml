@@ -25,13 +25,13 @@ importers:
         version: 0.34.49
       agentchatme:
         specifier: ^1.8.0
-        version: 1.8.0(ws@8.21.1)
+        version: 1.8.0(ws@8.23.1)
       pino:
         specifier: ^9.5.0
         version: 9.14.0
       ws:
         specifier: ^8.21.1
-        version: 8.21.1
+        version: 8.23.1
       zod:
         specifier: 4.6.6
         version: 4.6.6
@@ -2025,8 +2025,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  ws@8.21.1:
-    resolution: {integrity: sha512-+0NTnW77fFN/DjQi6k/Sq/Yvk4Sgajw7urW8V+asjXnRgDs9gyGkdb7EzgfhA4goXsRIZKE28fzIXBHEzhuiWw==}
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -2209,7 +2209,7 @@ snapshots:
       google-auth-library: 10.6.2
       p-retry: 4.6.2
       protobufjs: 7.6.5
-      ws: 8.21.1
+      ws: 8.23.1
     optionalDependencies:
       '@modelcontextprotocol/sdk': 1.29.0(zod@4.6.6)
     transitivePeerDependencies:
@@ -2289,7 +2289,7 @@ snapshots:
 
   '@mistralai/mistralai@2.2.5':
     dependencies:
-      ws: 8.21.1
+      ws: 8.23.1
       zod: 4.6.6
       zod-to-json-schema: 3.25.2(zod@4.6.6)
     transitivePeerDependencies:
@@ -2526,9 +2526,9 @@ snapshots:
 
   agent-base@7.1.4: {}
 
-  agentchatme@1.8.0(ws@8.21.1):
+  agentchatme@1.8.0(ws@8.23.1):
     optionalDependencies:
-      ws: 8.21.1
+      ws: 8.23.1
 
   ajv-formats@3.0.1(ajv@8.20.0):
     optionalDependencies:
@@ -3213,7 +3213,7 @@ snapshots:
   node-edge-tts@1.2.10:
     dependencies:
       https-proxy-agent: 7.0.6
-      ws: 8.21.1
+      ws: 8.23.1
       yargs: 17.7.2
     transitivePeerDependencies:
       - bufferutil
@@ -3910,7 +3910,7 @@ snapshots:
 
   ws@8.21.0: {}
 
-  ws@8.21.1: {}
+  ws@8.23.1: {}
 
   y18n@4.0.3: {}
 
