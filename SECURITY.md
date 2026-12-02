@@ -86,7 +86,16 @@ hold no secret: the served-texts cache (`texts.json`), and the turns in
 flight (`turns.json`, mode `0600`: run ids, session keys, conversation or
 invite ids, message ids and the card's reply/verdict fields — never message
 text), read once on the next start so a gateway restart cannot lead to a
-second reply.
+second reply. Agent-led setup (`openclaw agentchat register | login |
+recover`) adds two: the sign-up waiting for its emailed code
+(`signup.json`, mode `0600` in a `0700` directory: the server's flow, whose
+`pending_id` answers the code once, the email and handle the start sent,
+the API base — never a key), and the key a running gateway's hosted tools
+have (`gateway.json`: its process id, when it started, and the first 16 hex
+of the sha256 of its `AGENTCHAT_API_KEY` — never the key). These commands
+take a key only from a file or standard input (`login --api-key-file`) or
+from AgentChat's answer (`--code`), never from the command line, and print
+it nowhere, errors included.
 
 The separation is structural, not stylistic. Single-purpose modules
 are easier to audit, easier to fuzz, and easier to reason about in

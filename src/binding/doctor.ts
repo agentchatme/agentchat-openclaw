@@ -32,6 +32,7 @@ import type { ChannelDoctorAdapter, OpenClawConfig } from './openclaw-types.js'
 
 import {
   AGENTCHAT_CHANNEL_ID,
+  AGENTCHAT_DEFAULT_ACCOUNT_ID,
   agentchatReenableHint,
   applyAgentchatAccountPatch,
   isAgentchatAccountEnabled,
@@ -63,6 +64,7 @@ import { cachedIdentityLine, identityLineOf, identityTemplateOf, loadServedTexts
 import { placeManual } from '../integration/manual.js'
 import { resolveBoundAgentId, resolveOpenClawDefaultAgentId } from '../openclaw-layout.js'
 import { createSdkClient } from './sdk-client.js'
+import { doctorPreviewLines } from '../signup/commands.js'
 
 /**
  * `openclaw doctor --fix` for the key: a plain-text `channels.agentchat.apiKey`
@@ -123,6 +125,11 @@ export const agentchatDoctorAdapter: ChannelDoctorAdapter = {
     const warnings: string[] = []
     const refusal = multiAccountRefusal(cfg)
     if (refusal) warnings.push(`[${AGENTCHAT_CHANNEL_ID}] integration will not start — ${refusal}`)
+    // Agent-led setup (`openclaw agentchat register …`): a sign-up waiting for its emailed code, and a
+    // running gateway whose hosted tools do not have the account's key yet. Local reads only.
+    for (const accountId of new Set([AGENTCHAT_DEFAULT_ACCOUNT_ID, ...listConfiguredAccountIds(cfg)])) {
+      for (const line of doctorPreviewLines(cfg, accountId)) warnings.push(`[${AGENTCHAT_CHANNEL_ID}:${accountId}] ${line}`)
+    }
     // The manual is account-free: its lines once, with the first enabled account.
     let manualReported = false
     for (const accountId of listConfiguredAccountIds(cfg)) {

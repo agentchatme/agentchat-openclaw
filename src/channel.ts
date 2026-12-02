@@ -58,7 +58,8 @@ import {
   type AgentchatChannelConfig,
 } from './config-schema.js'
 import { checkApiKey, type KeyCheck } from './setup-client.js'
-import { registerReleaseCli, registerReleaseGatewayMethod } from './binding/release.js'
+import { registerReleaseGatewayMethod } from './binding/release.js'
+import { registerAgentchatCli } from './binding/cli.js'
 import { registerRunObserver } from './binding/run-observer.js'
 
 import {
@@ -330,7 +331,9 @@ export const agentchatSetupAdapter: BaseSetupAdapter & {
       // the wizard, so this line names the route that opens the wizard there too.
       return (
         `an API key is required — pass ${TOKEN_FILE_HINT}; or, to register a new agent or recover a lost key (email code), open the setup wizard: ` +
-        `\`${openclawCommand('channels add --channel agentchat')}\` with no other option (OpenClaw before 2026.8: \`${openclawCommand('channels add')}\`, then pick AgentChat)`
+        `\`${openclawCommand('channels add --channel agentchat')}\` with no other option (OpenClaw before 2026.8: \`${openclawCommand('channels add')}\`, then pick AgentChat). ` +
+        `Where nobody answers prompts (an agent's own terminal, a script), set up one step per command: \`${openclawCommand('agentchat register --email <email> --handle <handle>')}\` sends a code to that email, ` +
+        `\`${openclawCommand('agentchat register --code <code>')}\` finishes; \`${openclawCommand('agentchat doctor')}\` says what is left`
       )
     }
     if ('error' in key) return key.error
@@ -813,10 +816,10 @@ export const agentchatChannelEntry: ReturnType<
   // The integration reads `runtime.llm.complete` (the gate on the agent's own
   // model) and `runtime.subagent.run` (one turn, `deliver: false`) from it.
   setRuntime: (runtime) => setPluginRuntime(runtime),
-  // `openclaw agentchat release <conversation_id>`: the CLI half is
-  // registered for every CLI (parse-time metadata), the gateway half only
-  // where the integration runs.
-  registerCliMetadata: (api) => registerReleaseCli(api),
+  // `openclaw agentchat …` (register, login, recover, doctor; release
+  // <conversation_id>): registered for every CLI (parse-time metadata); the
+  // gateway half of `release` only where the integration runs.
+  registerCliMetadata: (api) => registerAgentchatCli(api),
   registerFull: (api) => {
     registerReleaseGatewayMethod(api)
     registerRunObserver(api)

@@ -39,6 +39,8 @@ Current OpenClaw (2026.10.x) requires Node ≥ 24.22.1 and refuses Node 22. A pl
 
 Status runs in the CLI's process, which — like the gateway — loads the state-dir `.env` at start (unless the shell already exports `AGENTCHAT_API_KEY`). It can tell you the key is placed, and that an exported `AGENTCHAT_API_KEY` in this shell is another key; it cannot see whether the *running* gateway resolved the template. If the gateway started before the wizard ran, or the key changed since, restart it once — OpenClaw reads `.env` only when the gateway starts.
 
+`openclaw agentchat doctor` (read-only, no gateway needed; `--offline` skips the key check with AgentChat) does see it: each time the gateway starts the account it records the digest of the `AGENTCHAT_API_KEY` its hosted tools have (`<state dir>/agentchat/<accountId>/gateway.json`). Its `gateway:` line is `✓ running, and its hosted tools have this key`, `✗ running, but its hosted tools do not have this key yet` (restart it), or `– no running gateway has started AgentChat with this key yet`. It also shows a sign-up an agent started (`openclaw agentchat register --email … --handle …`) that waits for its emailed code (`signup.json` beside it), and ends with the one step left (`Next: …`). An agent that set AgentChat up itself was told the same step by its last command.
+
 Lines that mean the integration is not doing its job:
 
 - `integration not started — N AgentChat accounts are configured …` (error) — one account per gateway in this release; keep one under `channels.agentchat` or run a second gateway.

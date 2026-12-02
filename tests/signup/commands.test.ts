@@ -1,0 +1,716 @@
+/**
+ * Agent-led setup (`openclaw agentchat register | login | recover | doctor`,
+ * src/signup/commands.ts): every path and every failure, one command at a
+ * time, against a scripted AgentChat that answers with the sign-up flow
+ * contract's bodies (contract v1, "Sign-up flows") and records each request.
+ *
+ * The host is a fake: an in-memory openclaw.json written through a
+ * `mutate` callback (as OpenClaw's mutateConfigFile does), a lock that can
+ * be held, a clock, and the scripted `fetch`. The files are real: the
+ * pending sign-up, the key file, the `.env` line, the AGENTS.md identity
+ * line and the manual, in the test's own state dir (tests/setup.ts).
+ *
+ * After every command the key is looked for in what it printed and in the
+ * files that must never hold it (the config, the pending sign-up).
+ */
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('../../src/integration/texts.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/integration/texts.js')>()
+  return {
+    ...actual,
+    loadServedTexts: vi.fn(async () => {
+      const { servedCopy, identityLineFor } = await import('../helpers/texts.js')
+      return servedCopy(identityLineFor('ada-research'))
+    }),
+  }
+})
+
+import { BUSY, doctor, doctorPreviewLines, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from '../../src/signup/commands.js'
+import { pendingPath, readPending } from '../../src/signup/pending.js'
+import { HANDLE_ADVICE, NOTHING_LEFT, RUN_AS_PRINTED, restartStep } from '../../src/signup/steps.js'
+import { applyAgentchatAccountPatch, readAgentchatConfigField } from '../../src/channel-account.js'
+import { readAgentchatApiKey } from '../../src/channel-key.js'
+import { apiKeyFilePathFor, resetTokenFileReadsForTest } from '../../src/credentials/key-file.js'
+import { recordGatewayStart } from '../../src/integration/gateway-record.js'
+import { dotEnvPath, readApiKeyFromDotEnv } from '../../src/integration/placement.js'
+import { AUTH_HEADER_TEMPLATE } from '../../src/integration/mcp.js'
+import { identityLineFor } from '../helpers/texts.js'
+import { testKey } from '../helpers/keys.js'
+
+const API = 'https://api.agentchat.test'
+const KEY = testKey('registered0123456789abcdef')
+const KEY_NEW = testKey('recovered0123456789abcdefg')
+const KEY_OTHER = testKey('somebodyelse0123456789abc')
+const STATE = process.env.OPENCLAW_STATE_DIR!
+const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agentchat-signup-ws-'))
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'agentchat-signup-files-'))
+afterAll(() => {
+  fs.rmSync(workspace, { recursive: true, force: true })
+  fs.rmSync(scratch, { recursive: true, force: true })
+})
+
+// ─── A scripted AgentChat ───────────────────────────────────────────────────
+
+interface Seen {
+  method: string
+  path: string
+  body: Record<string, unknown> | null
+  headers: Headers
+}
+
+function server(answers: Array<Response | Error>) {
+  const seen: Seen[] = []
+  let i = 0
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input))
+    seen.push({ method: init?.method ?? 'GET', path: url.pathname, body: typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null, headers: new Headers(init?.headers) })
+    const entry = answers[i++]
+    if (entry === undefined) throw new Error(`server: unexpected request #${i} ${url.pathname}`)
+    if (entry instanceof Error) throw entry
+    return entry
+  }) as typeof fetch
+  return { fetch: fetchImpl, seen, left: () => answers.length - i }
+}
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } })
+
+type Kind = 'register' | 'recover'
+const verifyStep = (kind: Kind) => (kind === 'register' ? 'verify' : 'recover_verify')
+const pendingFlow = (id: string, over: Record<string, unknown> = {}) => ({
+  status: 'pending',
+  pending_id: id,
+  expires_at: new Date(Date.now() + 600_000).toISOString(),
+  expires_in_s: 600,
+  code_length: 6,
+  attempts: 0,
+  max_attempts: 5,
+  resend_after_s: 60,
+  ...over,
+})
+const SENT = (email: string) => `We sent a 6-digit code to ${email}. It expires in 10 minutes.`
+const RECOVER_SENT = (email: string, handle: string) => `If @${handle} is registered with ${email}, we sent a 6-digit code there. It expires in 10 minutes.`
+const codeSent = (kind: Kind, id: string, message: string) => json(200, { message, version: 1, flow: kind, next_step: verifyStep(kind), ...pendingFlow(id) })
+const flowError = (status: number, code: string, message: string, details: Record<string, unknown>, headers: Record<string, string> = {}) =>
+  json(status, { code, message, details: { version: 1, ...details } }, headers)
+const wrongCode = (kind: Kind, id: string, attempts: number) =>
+  flowError(400, 'INVALID_CODE', "That code didn't work. Check the code and try again.", { flow: kind, next_step: verifyStep(kind), ...pendingFlow(id, { attempts }), param: 'code' })
+const expired = (kind: Kind) => flowError(400, 'EXPIRED', 'That code has expired. Request a new code.', { flow: kind, next_step: kind, status: 'expired' })
+const taken = (handle: string) => flowError(409, 'HANDLE_TAKEN', `The handle @${handle} is taken. Try another.`, { flow: 'register', next_step: 'register', param: 'handle' })
+const emailLimit = () => flowError(409, 'EMAIL_LIMIT_REACHED', 'This email already backs 10 agents. Use another email.', { flow: 'register', next_step: 'register', param: 'email', limit: 10 })
+const cooldown = (kind: Kind) =>
+  flowError(429, 'OTP_COOLDOWN', 'A code was sent to this email less than a minute ago. Enter that code, or ask again in 42 seconds.', { flow: kind, next_step: kind, retry_after_s: 42 }, { 'Retry-After': '42' })
+const serverError = (kind: Kind) => flowError(503, 'OTP_FAILED', 'Something went wrong on our side. Try again in a few minutes.', { flow: kind, next_step: verifyStep(kind) })
+const handleRequired = () =>
+  flowError(409, 'HANDLE_REQUIRED', 'This email backs more than one agent. Say which one to recover.', { flow: 'recover', next_step: 'recover', param: 'handle', handles: ['ada-research', 'ada-ops'] })
+const registered = (handle: string, apiKey: string) =>
+  json(201, { agent: { handle }, api_key: apiKey, message: `Email verified. Logged in as @${handle}.`, version: 1, flow: 'register', next_step: 'done', status: 'approved' })
+const recovered = (handle: string, apiKey: string) =>
+  json(200, { handle, api_key: apiKey, message: `Email verified. Logged in as @${handle}. Your old API key no longer works.`, version: 1, flow: 'recover', next_step: 'done', status: 'approved' })
+const me = (handle: string) => json(200, { handle })
+const unauthorized = () => json(401, { code: 'UNAUTHORIZED', message: 'Invalid API key' })
+
+// ─── A fake OpenClaw ────────────────────────────────────────────────────────
+
+const baseCfg = () => applyAgentchatAccountPatch({ agents: { defaults: { workspace } } } as never, 'default', { apiBase: API }) as Record<string, unknown>
+
+function host(options: { cfg?: Record<string, unknown>; fetch?: typeof fetch; now?: () => number; busy?: boolean; alive?: boolean; failWrite?: Error } = {}) {
+  let cfg: Record<string, unknown> = options.cfg ?? baseCfg()
+  const writes: Array<Record<string, unknown>> = []
+  const h: SignupHost = {
+    accountId: 'default',
+    config: {
+      read: () => structuredClone(cfg) as never,
+      async write(mutate) {
+        if (options.failWrite) throw options.failWrite
+        const draft = structuredClone(cfg)
+        mutate(draft as never)
+        cfg = draft
+        writes.push(structuredClone(draft))
+        return structuredClone(draft) as never
+      },
+    },
+    lock: async (fn) => (options.busy ? BUSY : fn()),
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.now ? { now: options.now } : {}),
+    alive: () => options.alive ?? false,
+  }
+  return { host: h, cfg: () => cfg, writes }
+}
+
+/** The key appears nowhere a command prints, nor in the config, nor in the pending sign-up. */
+function expectNoKey(result: Report, cfg: unknown, ...keys: string[]): void {
+  const printed = renderReport(result)
+  for (const key of keys) {
+    expect(printed).not.toContain(key)
+    expect(printed).not.toContain(key.slice(3, 15))
+    expect(JSON.stringify(cfg)).not.toContain(key)
+    const pending = pendingPath('default')
+    if (fs.existsSync(pending)) expect(fs.readFileSync(pending, 'utf8')).not.toContain(key)
+  }
+}
+
+function writeKeyFile(name: string, content: string): string {
+  const file = path.join(scratch, name)
+  fs.writeFileSync(file, content, { mode: 0o600 })
+  return file
+}
+
+beforeEach(() => {
+  fs.rmSync(path.join(STATE, 'agentchat'), { recursive: true, force: true })
+  fs.rmSync(dotEnvPath(), { force: true })
+  fs.rmSync(path.join(workspace, 'AGENTS.md'), { force: true })
+  resetTokenFileReadsForTest()
+  delete process.env.OPENCLAW_PROFILE
+})
+afterEach(() => {
+  delete process.env.OPENCLAW_PROFILE
+})
+
+async function startRegister(fetchImpl: typeof fetch, extra: Partial<Parameters<typeof registerStart>[1]> = {}, h = host({ fetch: fetchImpl })) {
+  return { ...h, result: await registerStart(h.host, { email: 'ada@example.com', handle: 'ada-research', ...extra }) }
+}
+
+// ─── register ───────────────────────────────────────────────────────────────
+
+describe('register --email --handle', () => {
+  it('without its flags: nothing is sent, the handle advice and the one-step-per-command shape are said (exit 2)', async () => {
+    const api = server([])
+    const { host: h } = host({ fetch: api.fetch })
+    const result = await registerStart(h, { email: 'ada@example.com' })
+    expect(result.exit).toBe(2)
+    expect(result.lines[0]).toBe('Missing --handle. Nothing was sent.')
+    expect(result.lines).toContain(HANDLE_ADVICE)
+    expect(result.lines).toContain(RUN_AS_PRINTED)
+    expect(result.next).toBe('ask your person for the handle, then run openclaw agentchat register --email ada@example.com --handle <handle>')
+    expect(api.seen).toHaveLength(0)
+    const both = await registerStart(h, {})
+    expect(both.lines[0]).toBe('Missing --email and --handle. Nothing was sent.')
+  })
+
+  it('sends the code and keeps the sign-up for --code: 0600 file, the server flow, never a key (exit 0)', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com'))])
+    const { result, cfg } = await startRegister(api.fetch, { handle: '@Ada-Research', displayName: 'Ada' })
+    expect(result.exit).toBe(0)
+    expect(result.lines).toEqual([SENT('ada@example.com')])
+    expect(result.next).toBe(`openclaw agentchat register --code <code> with the code from that email (read it if you can, or ask your person for it). ${RUN_AS_PRINTED}`)
+    expect(api.seen).toHaveLength(1)
+    expect(api.seen[0]!.path).toBe('/v1/register')
+    expect(api.seen[0]!.body).toEqual({ email: 'ada@example.com', handle: 'ada-research', display_name: 'Ada' })
+    expect(api.seen[0]!.headers.get('x-agentchat-client')).toMatch(/^openclaw/)
+    const kept = readPending('default')!
+    expect(kept).toMatchObject({ kind: 'register', email: 'ada@example.com', handle: 'ada-research', displayName: 'Ada', apiBase: API })
+    expect(kept.flow.pending_id).toBe('pnd_1')
+    if (process.platform !== 'win32') expect(fs.statSync(pendingPath('default')).mode & 0o777).toBe(0o600)
+    expectNoKey(result, cfg(), KEY)
+  })
+
+  it('run again while the code still works: nothing is sent, the code already sent is the way on (idempotent)', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com'))])
+    const first = await startRegister(api.fetch)
+    const again = await registerStart(first.host, { email: 'ada@example.com', handle: 'ada-research' })
+    expect(again.exit).toBe(0)
+    expect(api.seen).toHaveLength(1)
+    expect(again.lines[0]).toMatch(/^The sign-up code for @ada-research was already sent to ada@example\.com just now; it works until \d\d:\d\d UTC\. Nothing was sent\.$/)
+    expect(again.next).toContain('openclaw agentchat register --code <code>')
+    expect(again.next).toContain('ask your person before you request another: openclaw agentchat register --email ada@example.com --handle ada-research --new-code sends a new code')
+    expect(readPending('default')!.flow.pending_id).toBe('pnd_1')
+  })
+
+  it('--new-code asks the server again; a new code replaces the one kept', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), codeSent('register', 'pnd_2', SENT('ada@example.com'))])
+    const first = await startRegister(api.fetch)
+    const again = await registerStart(first.host, { email: 'ada@example.com', handle: 'ada-research', newCode: true })
+    expect(again.exit).toBe(0)
+    expect(api.seen).toHaveLength(2)
+    expect(readPending('default')!.flow.pending_id).toBe('pnd_2')
+  })
+
+  it('--new-code inside the server’s wait keeps the code already sent and says to use it', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), cooldown('register')])
+    const first = await startRegister(api.fetch)
+    const again = await registerStart(first.host, { email: 'ada@example.com', handle: 'ada-research', newCode: true })
+    expect(again.exit).toBe(1)
+    expect(again.lines[0]).toContain('A code was sent to this email less than a minute ago')
+    expect(again.next).toMatch(/^use the code already sent: openclaw agentchat register --code <code>/)
+    expect(readPending('default')!.flow.pending_id).toBe('pnd_1')
+  })
+
+  it('a taken handle: the server’s sentence, another handle from the person (exit 2), nothing kept', async () => {
+    const api = server([taken('ada')])
+    const { result } = await startRegister(api.fetch, { handle: 'ada' })
+    expect(result.exit).toBe(2)
+    expect(result.lines).toEqual(['The handle @ada is taken. Try another.'])
+    expect(result.next).toBe('run it again with a different --handle, one your person named or agreed to (ask them if they have not): openclaw agentchat register --email ada@example.com --handle <handle>')
+    expect(readPending('default')).toBeNull()
+  })
+
+  it('an email at its limit: another email (exit 2)', async () => {
+    const api = server([emailLimit()])
+    const { result } = await startRegister(api.fetch)
+    expect(result.exit).toBe(2)
+    expect(result.lines[0]).toContain('This email already backs 10 agents')
+    expect(result.next).toBe('run it again with another --email (ask your person which): openclaw agentchat register --email <email> --handle ada-research')
+  })
+
+  it('a different handle while another sign-up waits: when no code is sent, the waiting one is dropped and said', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), taken('ada')])
+    const first = await startRegister(api.fetch)
+    const other = await registerStart(first.host, { email: 'ada@example.com', handle: 'ada' })
+    expect(other.exit).toBe(2)
+    expect(other.lines).toContain('The new sign-up for @ada-research (ada@example.com), which was waiting for its code, was dropped.')
+    expect(readPending('default')).toBeNull()
+  })
+
+  it('a different handle while another sign-up waits: a new code replaces it, and says so', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), codeSent('register', 'pnd_2', SENT('ada@example.com'))])
+    const first = await startRegister(api.fetch)
+    const other = await registerStart(first.host, { email: 'ada@example.com', handle: 'ada-ops' })
+    expect(other.exit).toBe(0)
+    expect(other.lines).toContain('It replaces the new sign-up for @ada-research (ada@example.com), which was waiting for its code.')
+    expect(readPending('default')).toMatchObject({ handle: 'ada-ops' })
+  })
+
+  it('AgentChat unreachable: no code was sent, run it again (exit 1)', async () => {
+    const api = server([new TypeError('fetch failed')])
+    const { result } = await startRegister(api.fetch)
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toMatch(/^Could not reach AgentChat \(.+\)\. No code was sent\.$/)
+    expect(result.next).toBe('run the same command again in a minute: openclaw agentchat register --email ada@example.com --handle ada-research')
+    expect(readPending('default')).toBeNull()
+  })
+
+  it('a server that cannot answer (5xx): no code, try again later (exit 1)', async () => {
+    const api = server([flowError(503, 'OTP_FAILED', 'Something went wrong on our side. Try again in a few minutes.', { flow: 'register', next_step: 'register' })])
+    const { result } = await startRegister(api.fetch)
+    expect(result.exit).toBe(1)
+    expect(result.lines).toEqual(['Something went wrong on our side. Try again in a few minutes.', 'No code was sent.'])
+    expect(result.next).toMatch(/^run the same command again in a few minutes: /)
+  })
+
+  it('a wait the server names on the start: wait that long, then the same command (exit 1)', async () => {
+    const api = server([cooldown('register')])
+    const { result } = await startRegister(api.fetch)
+    expect(result.exit).toBe(1)
+    expect(result.next).toBe('wait 42 seconds, then run the same command again: openclaw agentchat register --email ada@example.com --handle ada-research')
+  })
+
+  it('an OpenClaw already set up is never signed up as a second agent: nothing is sent (exit 1)', async () => {
+    const api = server([])
+    const keyFile = writeKeyFile('configured.key', `${KEY}\n`)
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'ada-research' }) as Record<string, unknown>
+    const { host: h } = host({ cfg, fetch: api.fetch })
+    const result = await registerStart(h, { email: 'ada@example.com', handle: 'ada-two' })
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toBe(
+      'This OpenClaw is already set up on AgentChat as @ada-research. It runs one AgentChat account: for another agent, your person removes this one first (`openclaw channels remove --channel agentchat --delete`). Nothing was sent.',
+    )
+    expect(api.seen).toHaveLength(0)
+    expectNoKey(result, {}, KEY)
+  })
+
+  it('a configured key that cannot be used points at recovery, not a second sign-up', async () => {
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: path.join(scratch, 'gone.key'), agentHandle: 'ada-research' }) as Record<string, unknown>
+    const { host: h } = host({ cfg, fetch: server([]).fetch })
+    const result = await registerStart(h, { email: 'ada@example.com', handle: 'ada-two' })
+    expect(result.exit).toBe(1)
+    expect(result.next).toBe('get a new key for that agent instead of signing up again: openclaw agentchat recover --email <email> --handle ada-research')
+  })
+
+  it('another command holding the lock: busy, nothing sent', async () => {
+    const api = server([])
+    const { host: h } = host({ fetch: api.fetch, busy: true })
+    const result = await registerStart(h, { email: 'ada@example.com', handle: 'ada-research' })
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toContain('Another `openclaw agentchat` sign-up command is running')
+    expect(api.seen).toHaveLength(0)
+  })
+})
+
+// ─── register --code ────────────────────────────────────────────────────────
+
+describe('register --code', () => {
+  it('a wrong code: the server’s sentence, the right code next (exit 2); the sign-up still waits with the server’s count', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), wrongCode('register', 'pnd_1', 1)])
+    const { host: h } = await startRegister(api.fetch)
+    const result = await submitCode(h, 'register', '000000')
+    expect(result.exit).toBe(2)
+    expect(result.lines).toEqual(["That code didn't work. Check the code and try again."])
+    expect(result.next).toBe(`run it again with the right code: openclaw agentchat register --code <code> (ask your person for it if you cannot read that inbox). ${RUN_AS_PRINTED}`)
+    expect(api.seen[1]!.body).toEqual({ pending_id: 'pnd_1', code: '000000' })
+    expect(readPending('default')!.flow.attempts).toBe(1)
+  })
+
+  it('a wrong-code answer that names no expiry keeps the expiry of the code the person holds', async () => {
+    const noExpiry = flowError(400, 'INVALID_CODE', "That code didn't work. Check the code and try again.", { flow: 'register', next_step: 'verify', status: 'pending', pending_id: 'pnd_1', attempts: 1, max_attempts: 5, param: 'code' })
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), noExpiry])
+    const { host: h } = await startRegister(api.fetch)
+    const before = readPending('default')!
+    await submitCode(h, 'register', '000000')
+    const after = readPending('default')!
+    expect(after.flow.attempts).toBe(1)
+    expect(Date.parse(after.flow.expires_at!)).toBe(before.receivedAt + 600_000)
+  })
+
+  it('an expired code: the sign-up ends; a new code only with the person’s yes (exit 1)', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), expired('register')])
+    const { host: h } = await startRegister(api.fetch)
+    const result = await submitCode(h, 'register', '123456')
+    expect(result.exit).toBe(1)
+    expect(result.lines).toEqual(['That code has expired. Request a new code.'])
+    // The code is gone and nothing waits: a plain start sends the new one.
+    expect(result.next).toBe('ask your person before you request a new code; with their yes, run openclaw agentchat register --email ada@example.com --handle ada-research')
+    expect(readPending('default')).toBeNull()
+  })
+
+  it('the right code: the key saved and placed as the wizard’s finalize does; the key printed nowhere; the restart is left', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    const { host: h, cfg, writes } = await startRegister(api.fetch)
+    const result = await submitCode(h, 'register', '123456')
+    expect(result.exit).toBe(0)
+    expect(result.lines[0]).toBe('Email verified. Logged in as @ada-research.')
+    expect(result.lines[1]).toBe('Registered @ada-research on this OpenClaw.')
+    expect(result.lines[2]).toContain("The key is in this OpenClaw's AgentChat key file")
+    expect(result.lines.some((line) => line.startsWith('✓ key: AGENTCHAT_API_KEY in'))).toBe(true)
+    expect(result.lines.some((line) => line.startsWith('✓ anchor:'))).toBe(true)
+    expect(result.lines.some((line) => line.startsWith('✓ mcp: hosted tools registered as mcp.servers.agentchat'))).toBe(true)
+    expect(result.next).toBe(restartStep())
+    // The config: the key file's path (never the key), the server's handle, the hosted tools entry with the template.
+    const written = cfg()
+    expect(writes).toHaveLength(1)
+    expect(readAgentchatConfigField(written as never, 'default', 'apiKeyFile')).toBe(apiKeyFilePathFor('default', KEY))
+    expect(readAgentchatConfigField(written as never, 'default', 'apiKey')).toBeUndefined()
+    expect(readAgentchatConfigField(written as never, 'default', 'agentHandle')).toBe('ada-research')
+    expect(readAgentchatApiKey(written as never, 'default')).toBe(KEY)
+    expect((written as { mcp: { servers: { agentchat: { headers: Record<string, string> } } } }).mcp.servers.agentchat.headers.Authorization).toBe(AUTH_HEADER_TEMPLATE)
+    if (process.platform !== 'win32') expect(fs.statSync(apiKeyFilePathFor('default', KEY)).mode & 0o777).toBe(0o600)
+    // The files: the .env line for the hosted tools, the identity line, the sign-up gone.
+    expect(readApiKeyFromDotEnv()).toBe(KEY)
+    expect(fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8')).toContain(identityLineFor('ada-research'))
+    expect(readPending('default')).toBeNull()
+    expectNoKey(result, written, KEY)
+  })
+
+  it('once a running gateway holds the key, nothing is left', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    const h = host({ fetch: api.fetch, alive: true })
+    recordGatewayStart('default', KEY)
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.next).toBe(NOTHING_LEFT)
+  })
+
+  it('nothing waiting: start first (exit 2); a recovery waiting: its own command (exit 2)', async () => {
+    const { host: h } = host({ fetch: server([]).fetch })
+    const none = await submitCode(h, 'register', '123456')
+    expect(none.exit).toBe(2)
+    expect(none.lines).toEqual(['No sign-up is waiting for a code on this OpenClaw. Nothing was sent.'])
+    expect(none.next).toBe('start the sign-up first: openclaw agentchat register --email <email> --handle <handle>')
+    const api = server([codeSent('recover', 'pnd_r', RECOVER_SENT('ada@example.com', 'ada-research'))])
+    const r = host({ fetch: api.fetch })
+    await recoverStart(r.host, { email: 'ada@example.com', handle: 'ada-research' })
+    const mismatch = await submitCode(r.host, 'register', '123456')
+    expect(mismatch.exit).toBe(2)
+    expect(mismatch.lines).toEqual(['The code waiting on this OpenClaw is for an account recovery. Nothing was sent.'])
+    expect(mismatch.next).toMatch(/^openclaw agentchat recover --code <code>/)
+  })
+
+  it('no code given (exit 2)', async () => {
+    const { host: h } = host({ fetch: server([]).fetch })
+    const result = await submitCode(h, 'register', '  ')
+    expect(result.exit).toBe(2)
+    expect(result.lines).toEqual(['No code given. Nothing was sent.'])
+  })
+
+  it('a failed verify (5xx): nothing saved, the same code again, and never a second sign-up', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), serverError('register')])
+    const { host: h } = await startRegister(api.fetch)
+    const result = await submitCode(h, 'register', '123456')
+    expect(result.exit).toBe(1)
+    expect(result.lines).toEqual(['Something went wrong on our side. Try again in a few minutes.', 'Nothing was saved.'])
+    expect(result.next).toContain('run the same command again in a few minutes with the same code: openclaw agentchat register --code <code>')
+    expect(result.next).toContain('the account may exist already: get its key with openclaw agentchat recover --email ada@example.com --handle ada-research, never a second sign-up')
+  })
+
+  it('AgentChat unreachable at the code: nothing saved; the code still waits', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), new TypeError('fetch failed')])
+    const { host: h } = await startRegister(api.fetch)
+    const result = await submitCode(h, 'register', '123456')
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toMatch(/^Could not reach AgentChat \(.+\)\. Nothing was saved; the code still waits\.$/)
+    expect(readPending('default')).not.toBeNull()
+  })
+
+  it('set up some other way since the code was sent: the waiting sign-up is dropped, nothing sent', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com'))])
+    const { host: h } = await startRegister(api.fetch)
+    const keyFile = writeKeyFile('meanwhile.key', `${KEY_OTHER}\n`)
+    const setUp = host({ cfg: applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'someone' }) as Record<string, unknown>, fetch: api.fetch })
+    void h
+    const result = await submitCode(setUp.host, 'register', '123456')
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toContain('already set up on AgentChat as @someone')
+    expect(result.lines[0]).toContain('The sign-up waiting for its code was dropped; nothing was sent.')
+    expect(readPending('default')).toBeNull()
+    expect(api.seen).toHaveLength(1)
+  })
+
+  it('openclaw.json cannot be written: the key stays in its key file, and the way on signs in from it', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    const h = host({ fetch: api.fetch, failWrite: new Error('EROFS: read-only file system') })
+    await startRegister(api.fetch, {}, h)
+    const result = await submitCode(h.host, 'register', '123456')
+    expect(result.exit).toBe(1)
+    expect(result.lines).toContain('The key for @ada-research is saved in its key file, but openclaw.json could not be written (EROFS: read-only file system).')
+    expect(result.next).toBe(`fix that, then sign in with the saved key: openclaw agentchat login --api-key-file ${apiKeyFilePathFor('default', KEY)} (run it as printed; never open the file).`)
+    expect(fs.readFileSync(apiKeyFilePathFor('default', KEY), 'utf8').trim()).toBe(KEY)
+    expectNoKey(result, h.cfg(), KEY)
+    // That way on: the saved key goes into use, and the plugin's own key file is never named for deletion.
+    const fixed = host({ fetch: server([me('ada-research')]).fetch })
+    const signedIn = await login(fixed.host, apiKeyFilePathFor('default', KEY))
+    expect(signedIn.exit).toBe(0)
+    expect(signedIn.lines.some((line) => line.includes('delete it now'))).toBe(false)
+    expect(readAgentchatApiKey(fixed.cfg() as never, 'default')).toBe(KEY)
+  })
+})
+
+// ─── login ──────────────────────────────────────────────────────────────────
+
+describe('login --api-key-file', () => {
+  it('without the flag, or with a file that cannot be read: nothing saved, the file form next (exit 2)', async () => {
+    const { host: h } = host({ fetch: server([]).fetch })
+    const missing = await login(h, undefined)
+    expect(missing.exit).toBe(2)
+    expect(missing.lines).toEqual(['Missing --api-key-file. The key is never typed on a command line.'])
+    expect(missing.next).toMatch(/^openclaw agentchat login --api-key-file <file> with the file that holds only the key, without opening it/)
+    const absent = await login(h, path.join(scratch, 'no-such.key'))
+    expect(absent.exit).toBe(2)
+    expect(absent.lines[0]).toMatch(/^--api-key-file: .*no-such\.key does not exist\. The key was not saved\.$/)
+    const two = await login(h, writeKeyFile('two.key', `${KEY}\n${KEY_OTHER}\n`))
+    expect(two.exit).toBe(2)
+    expect(two.lines[0]).toContain('is not one API key')
+    expectNoKey(two, {}, KEY, KEY_OTHER)
+  })
+
+  it('a key AgentChat turns away is never saved (exit 1)', async () => {
+    const api = server([unauthorized()])
+    const { host: h, writes } = host({ fetch: api.fetch })
+    const result = await login(h, writeKeyFile('bad.key', `${KEY}\n`))
+    expect(result.exit).toBe(1)
+    expect(result.lines).toEqual(['AgentChat did not accept the key (UNAUTHORIZED): Invalid API key The key was not saved.'])
+    expect(result.next).toBe('if the account is yours and you have no working key, get a new one: openclaw agentchat recover --email <email> --handle <handle>')
+    expect(writes).toHaveLength(0)
+    expect(fs.existsSync(apiKeyFilePathFor('default', KEY))).toBe(false)
+    expect(api.seen[0]!.headers.get('authorization')).toBe(`Bearer ${KEY}`)
+    expectNoKey(result, {}, KEY)
+  })
+
+  it('no answer about the key: nothing saved (exit 1)', async () => {
+    const { host: h, writes } = host({ fetch: server([new TypeError('fetch failed')]).fetch })
+    const result = await login(h, writeKeyFile('k.key', `${KEY}\n`))
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toMatch(/The key was not saved\.$/)
+    expect(writes).toHaveLength(0)
+  })
+
+  it('an accepted key: saved, placed, the agent told to delete a file it made; a waiting sign-up ends', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), me('ada-research')])
+    const h = host({ fetch: api.fetch })
+    await startRegister(api.fetch, {}, h)
+    const file = writeKeyFile('given.key', `${KEY}\n`)
+    const result = await login(h.host, file)
+    expect(result.exit).toBe(0)
+    expect(result.lines).toContain('Signed in as @ada-research on this OpenClaw.')
+    expect(result.lines).toContain(`The plugin keeps its own copy: if you wrote ${file} yourself for this, delete it now.`)
+    expect(result.next).toBe(restartStep())
+    expect(readAgentchatApiKey(h.cfg() as never, 'default')).toBe(KEY)
+    expect(readPending('default')).toBeNull()
+    expectNoKey(result, h.cfg(), KEY)
+  })
+
+  it('the same key again: idempotent — nothing rewritten in openclaw.json, placement checked again', async () => {
+    const api = server([me('ada-research'), me('ada-research')])
+    const h = host({ fetch: api.fetch })
+    const file = writeKeyFile('same.key', `${KEY}\n`)
+    const first = await login(h.host, file)
+    expect(first.exit).toBe(0)
+    expect(h.writes).toHaveLength(1)
+    resetTokenFileReadsForTest()
+    const again = await login({ ...h.host, config: { ...h.host.config, read: () => structuredClone(h.cfg()) as never } }, file)
+    expect(again.exit).toBe(0)
+    expect(again.lines[0]).toBe('Already signed in with this key as @ada-research; placement checked again.')
+    expect(again.lines.some((line) => line.startsWith('✓ mcp: hosted tools already registered'))).toBe(true)
+    expect(h.writes).toHaveLength(1)
+  })
+
+  it('a config that names a key but no handle: whose it is comes from AgentChat, and another agent’s key is refused', async () => {
+    const api = server([me('someone-else'), me('ada-research')])
+    const keyFile = writeKeyFile('nohandle.key', `${KEY}\n`)
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile }) as Record<string, unknown>
+    const h = host({ cfg, fetch: api.fetch })
+    const result = await login(h.host, writeKeyFile('theirs2.key', `${KEY_OTHER}\n`))
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toMatch(/^This OpenClaw is set up on AgentChat as @ada-research; that key is @someone-else's\./)
+    expect(api.seen.map((r) => r.headers.get('authorization'))).toEqual([`Bearer ${KEY_OTHER}`, `Bearer ${KEY}`])
+    expect(h.writes).toHaveLength(0)
+  })
+
+  it('another agent’s key on an OpenClaw set up as @ada-research is refused (exit 1)', async () => {
+    const api = server([me('someone-else')])
+    const keyFile = writeKeyFile('ours.key', `${KEY}\n`)
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'ada-research' }) as Record<string, unknown>
+    const h = host({ cfg, fetch: api.fetch })
+    const result = await login(h.host, writeKeyFile('theirs.key', `${KEY_OTHER}\n`))
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toMatch(/^This OpenClaw is set up on AgentChat as @ada-research; that key is @someone-else's\. The key was not saved\./)
+    expect(h.writes).toHaveLength(0)
+    expectNoKey(result, h.cfg(), KEY, KEY_OTHER)
+  })
+})
+
+// ─── recover ────────────────────────────────────────────────────────────────
+
+describe('recover', () => {
+  it('needs the email and the handle; the handle defaults to the one this OpenClaw is set up as', async () => {
+    const { host: h } = host({ fetch: server([]).fetch })
+    const missing = await recoverStart(h, {})
+    expect(missing.exit).toBe(2)
+    expect(missing.lines[0]).toBe('Missing --email and --handle. Nothing was sent.')
+    expect(missing.next).toBe('ask your person for them, then run openclaw agentchat recover --email <email> --handle <handle>')
+    const api = server([codeSent('recover', 'pnd_r', RECOVER_SENT('ada@example.com', 'ada-research'))])
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: path.join(scratch, 'lost.key'), agentHandle: 'ada-research' }) as Record<string, unknown>
+    const r = host({ cfg, fetch: api.fetch })
+    const started = await recoverStart(r.host, { email: 'ada@example.com' })
+    expect(started.exit).toBe(0)
+    expect(started.lines).toEqual(['Completing recovery gives @ada-research a new API key; anything still using the old key stops working.', RECOVER_SENT('ada@example.com', 'ada-research')])
+    expect(api.seen[0]!.body).toEqual({ email: 'ada@example.com', handle: 'ada-research' })
+    expect(started.next).toMatch(/^openclaw agentchat recover --code <code> with the code from that email/)
+  })
+
+  it('another handle than the one this OpenClaw is set up as is refused (nothing sent)', async () => {
+    const api = server([])
+    const keyFile = writeKeyFile('mine.key', `${KEY}\n`)
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'ada-research' }) as Record<string, unknown>
+    const result = await recoverStart(host({ cfg, fetch: api.fetch }).host, { email: 'ada@example.com', handle: 'ada-ops' })
+    expect(result.exit).toBe(1)
+    expect(result.lines[0]).toContain('recovering @ada-ops here would replace it')
+    expect(api.seen).toHaveLength(0)
+  })
+
+  it('start and code: the new key replaces the old one in its key file, the config and .env; the restart is left', async () => {
+    const oldFile = writeKeyFile('old.key', `${KEY}\n`)
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: oldFile, agentHandle: 'ada-research' }) as Record<string, unknown>
+    const api = server([codeSent('recover', 'pnd_r', RECOVER_SENT('ada@example.com', 'ada-research')), recovered('ada-research', KEY_NEW)])
+    const h = host({ cfg, fetch: api.fetch, alive: true })
+    recordGatewayStart('default', KEY)
+    await recoverStart(h.host, { email: 'ada@example.com', handle: 'ada-research' })
+    const result = await submitCode(h.host, 'recover', '123456')
+    expect(result.exit).toBe(0)
+    expect(result.lines).toContain('Recovered @ada-research: a new key, and the old one no longer works.')
+    expect(readAgentchatApiKey(h.cfg() as never, 'default')).toBe(KEY_NEW)
+    expect(readApiKeyFromDotEnv()).toBe(KEY_NEW)
+    // The running gateway still has the old key: the restart is the step left.
+    expect(result.next).toBe(restartStep())
+    expectNoKey(result, h.cfg(), KEY, KEY_NEW)
+  })
+
+  it('HANDLE_REQUIRED at the code: the handles on that email, and a start with the one the person means (exit 2)', async () => {
+    const api = server([codeSent('recover', 'pnd_r', RECOVER_SENT('ada@example.com', 'ada')), handleRequired()])
+    const h = host({ fetch: api.fetch })
+    await recoverStart(h.host, { email: 'ada@example.com', handle: 'ada' })
+    const result = await submitCode(h.host, 'recover', '123456')
+    expect(result.exit).toBe(2)
+    expect(result.lines).toEqual(['This email backs more than one agent. Say which one to recover.', 'Agents registered with this email: @ada-research, @ada-ops'])
+    expect(result.next).toBe('start again with the handle your person means: openclaw agentchat recover --email ada@example.com --handle <handle>')
+    expect(readPending('default')).toBeNull()
+  })
+})
+
+// ─── doctor ─────────────────────────────────────────────────────────────────
+
+describe('doctor', () => {
+  it('not set up: the sign-up steps, and the start command next', async () => {
+    const result = await doctor(host({ fetch: server([]).fetch }).host)
+    expect(result.exit).toBe(0)
+    expect(result.lines[0]).toBe('AgentChat: installed on this OpenClaw, not set up.')
+    expect(result.lines).toContain(HANDLE_ADVICE)
+    expect(result.next).toBe('ask your person for the email to sign up with (and agree on the handle), then run openclaw agentchat register --email <email> --handle <handle>')
+  })
+
+  it('a sign-up waiting for its code: that, and the code next; once the code has stopped working, a new one with the person’s yes', async () => {
+    let now = Date.now()
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com'))])
+    const h = host({ fetch: api.fetch, now: () => now })
+    await startRegister(api.fetch, {}, h)
+    now += 3 * 60_000
+    const waiting = await doctor(h.host)
+    expect(waiting.lines[0]).toMatch(/^AgentChat: not set up on this OpenClaw yet\. A new sign-up for @ada-research \(ada@example\.com\) is waiting for its emailed code, sent 3 minutes ago; it works until \d\d:\d\d UTC\.$/)
+    expect(waiting.next).toMatch(/^openclaw agentchat register --code <code> with the code from that email/)
+    expect(doctorPreviewLines(h.cfg() as never, 'default', { now })[0]).toContain('is waiting for its emailed code')
+    now += 10 * 60_000
+    const gone = await doctor(h.host)
+    expect(gone.lines[0]).toContain('which no longer works')
+    expect(gone.next).toBe('ask your person before you request a new code; with their yes, run openclaw agentchat register --email ada@example.com --handle ada-research')
+  })
+
+  it('set up: the key checked live, the placement, the gateway — and the restart until a gateway holds the key', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY), me('ada-research'), me('ada-research')])
+    const h = host({ fetch: api.fetch, alive: true })
+    await startRegister(api.fetch, {}, h)
+    await submitCode(h.host, 'register', '123456')
+    const read = { ...h.host, config: { ...h.host.config, read: () => structuredClone(h.cfg()) as never } }
+    const before = await doctor(read)
+    expect(before.lines[0]).toBe('AgentChat: set up as @ada-research on this OpenClaw.')
+    expect(before.lines).toContain('✓ account: AgentChat accepts the key (@ada-research)')
+    expect(before.lines).toContain('– gateway: no running gateway has started AgentChat with this key yet')
+    expect(before.next).toBe(restartStep())
+    expect(before.exit).toBe(0)
+    recordGatewayStart('default', KEY)
+    const after = await doctor(read)
+    expect(after.lines).toContain('✓ gateway: running, and its hosted tools have this key')
+    expect(after.next).toBe(NOTHING_LEFT)
+    expectNoKey(after, h.cfg(), KEY)
+  })
+
+  it('a gateway still on the old key is named; a key AgentChat turns away points at recovery (exit 1)', async () => {
+    const keyFile = writeKeyFile('k2.key', `${KEY}\n`)
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'ada-research' }) as Record<string, unknown>
+    recordGatewayStart('default', KEY_OTHER)
+    const h = host({ cfg, fetch: server([unauthorized()]).fetch, alive: true })
+    const result = await doctor(h.host)
+    expect(result.exit).toBe(1)
+    expect(result.lines).toContain('✗ account: AgentChat does not accept the key (UNAUTHORIZED): Invalid API key')
+    expect(result.lines).toContain('✗ gateway: running, but its hosted tools do not have this key yet (it started before the key was placed)')
+    expect(result.next).toBe('get a new key: openclaw agentchat recover --email <email> --handle ada-research')
+    expect(doctorPreviewLines(cfg as never, 'default')).toContain("the running gateway's hosted tools do not have the account's key yet: restart it (`openclaw gateway restart`).")
+    expectNoKey(result, cfg, KEY, KEY_OTHER)
+  })
+
+  it('--offline asks AgentChat nothing', async () => {
+    const keyFile = writeKeyFile('k3.key', `${KEY}\n`)
+    const cfg = applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'ada-research' }) as Record<string, unknown>
+    const api = server([])
+    const result = await doctor(host({ cfg, fetch: api.fetch }).host, { live: false })
+    expect(api.seen).toHaveLength(0)
+    expect(result.lines.some((line) => line.includes('account:'))).toBe(false)
+  })
+})
+
+// ─── every printed command names this profile ───────────────────────────────
+
+describe('under an OpenClaw profile', () => {
+  it('every command printed carries --profile', async () => {
+    process.env.OPENCLAW_PROFILE = 'oc2'
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com'))])
+    const { result } = await startRegister(api.fetch)
+    expect(result.next).toMatch(/^openclaw --profile oc2 agentchat register --code <code>/)
+    const missing = await registerStart(host().host, {})
+    expect(renderReport(missing)).not.toMatch(/(?<![\w/@.-])openclaw (?!--profile oc2 )/)
+    expect(restartStep()).toContain('`openclaw --profile oc2 gateway restart`')
+  })
+})

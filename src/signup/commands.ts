@@ -1,0 +1,804 @@
+/**
+ * Agent-led setup: `openclaw agentchat register | login | recover | doctor`,
+ * one step per command, nothing asked.
+ *
+ * The interactive wizard (`channel.wizard.ts`) waits at prompts nobody
+ * answers in an agent's terminal. These commands do the same setup the way
+ * an agent can: each one makes at most one sign-up call, saves what the
+ * next command needs, and ends with ONE next step (`Report.next`).
+ *
+ * The rules are the server's (contract v1, "Sign-up flows"). Every sentence
+ * about a code, a handle or an email is the server's `message`, shown as it
+ * is; what comes next is the kit's `actionOf`, read by its step functions
+ * (`integration.account.start` / `submitCode`). This module keeps no
+ * attempt count, code format, limit or wait of its own. What is OpenClaw's,
+ * and lives here: when a command runs one step, where the flow waits
+ * between two commands (`./pending.ts`), the command to run next, and the
+ * placement — the same as the wizard's finalize: the key in its owner-only
+ * key file (never on a command line, never printed), the config naming that
+ * file with the handle the server returned, the hosted tools entry, the
+ * `.env` line they read, the served identity line and the manual.
+ *
+ * States of one account (`doctor` reads them; the commands move between them):
+ *
+ *   not set up ──register|recover --email --handle──▶ code sent (signup.json)
+ *   code sent  ──… --code (done)──────────────────▶ set up (key file + config)
+ *   code sent  ──… --code (wrong code / a wait)───▶ code sent (flow updated)
+ *   code sent  ──… --code (code gone, input to change, stop)──▶ not set up
+ *   any        ──login --api-key-file (accepted)──▶ set up
+ *   set up     ──recover … (same handle)───────────▶ code sent ──▶ set up (new key)
+ *
+ * Idempotent: a start repeated while its code still works sends nothing
+ * (the manual: "never request a new code your human did not ask for");
+ * `--new-code` asks for another. A key saved again places nothing new. A
+ * sign-up never replaces the agent this OpenClaw is set up as. The commands
+ * that change the sign-up state hold one lock per account.
+ */
+
+import * as path from 'node:path'
+
+import { ConnectionError, integration, type SignupFlow } from 'agentchatme'
+import type { OpenClawConfig } from 'openclaw/plugin-sdk/channel-core'
+
+import {
+  AGENTCHAT_DEFAULT_ACCOUNT_ID,
+  MIN_API_KEY_LENGTH,
+  agentchatReenableHint,
+  applyAgentchatAccountPatch,
+  isAgentchatAccountEnabled,
+  listConfiguredAccountIds,
+  readAgentchatConfigField,
+} from '../channel-account.js'
+import { resolveAgentchatApiKey } from '../channel-key.js'
+import { openclawCommand } from '../cli-command.js'
+import { accountKeysDir, readTokenFile } from '../credentials/key-file.js'
+import { readApiKeyVariable } from '../credentials/read-env.js'
+import { createSdkClient } from '../binding/sdk-client.js'
+import { gatewayKeyState, type GatewayKeyState } from '../integration/gateway-record.js'
+import { placeManual } from '../integration/manual.js'
+import { DEFAULT_API_BASE, withHostedMcpEntry, type McpEntryOutcome } from '../integration/mcp.js'
+import {
+  applyIntegrationConfig,
+  checkPlacement,
+  describeMcpOutcome,
+  formatPlacement,
+  placeIntegration,
+  resolvePlacementAgentId,
+  storeAccountKey,
+  type PlacementStep,
+} from '../integration/placement.js'
+import { cachedIdentityLine, identityLineOf, identityTemplateOf, loadServedTexts } from '../integration/texts.js'
+import { expandUserPath, resolveOpenClawStateDir } from '../openclaw-layout.js'
+import { accountCallOptions, checkApiKey } from '../setup-client.js'
+import {
+  codeExpiresAt,
+  codeMayWork,
+  dropPending,
+  readPending,
+  resendLeftS,
+  sameStart,
+  savePending,
+  waits,
+  type PendingSignup,
+} from './pending.js'
+import {
+  DOCTOR_COMMAND,
+  HANDLE_ADVICE,
+  HANDLE_RETRY,
+  KEY_KEPT,
+  LOGIN_COMMAND,
+  NOTHING_LEFT,
+  RUN_AS_PRINTED,
+  ago,
+  clockUtc,
+  finishCommand,
+  finishStep,
+  noPendingLine,
+  otherKindLine,
+  restartStep,
+  seconds,
+  shellValue,
+  signUpSteps,
+  signupNoun,
+  startCommand,
+  type SignupKind,
+} from './steps.js'
+
+type StepResult = integration.AccountStepResult
+
+/** 0: done what was asked (a code sent, a key saved, a diagnosis). 2: an input to change (a flag, the code, the handle). 1: anything else. */
+export type ExitCode = 0 | 1 | 2
+
+/** What a command says: what happened, then the one thing to do next. Never a key. */
+export interface Report {
+  readonly exit: ExitCode
+  readonly lines: readonly string[]
+  readonly next: string
+}
+
+/** How the commands reach OpenClaw's config. */
+export interface ConfigStore {
+  /** The config as OpenClaw loaded it for this command. */
+  read(): OpenClawConfig
+  /**
+   * One transactional write of `openclaw.json` (OpenClaw's
+   * `mutateConfigFile`, on the file's own shape): `mutate` edits the draft
+   * in place, or throws to write nothing. Resolves with the config written.
+   */
+  write(mutate: (draft: OpenClawConfig) => void): Promise<OpenClawConfig>
+}
+
+export const BUSY: unique symbol = Symbol('busy')
+
+export interface SignupHost {
+  readonly accountId: string
+  readonly config: ConfigStore
+  /** Run `fn` holding the account's sign-up lock; BUSY when another command holds it. */
+  lock<T>(fn: () => Promise<T>): Promise<T | typeof BUSY>
+  /** `fetch` for every AgentChat call (tests); the global one otherwise. */
+  readonly fetch?: typeof fetch
+  readonly now?: () => number
+  /** OpenClaw's state dir (tests); resolved as OpenClaw does otherwise. */
+  readonly stateDir?: string
+  /** Whether a process id is alive (tests); `process.kill(pid, 0)` otherwise. */
+  readonly alive?: (pid: number) => boolean
+}
+
+export interface StartOptions {
+  readonly email?: string | undefined
+  readonly handle?: string | undefined
+  readonly displayName?: string | undefined
+  /** Send a new code even though the one already sent still works (the person asked for it). */
+  readonly newCode?: boolean | undefined
+}
+
+function report(exit: ExitCode, lines: ReadonlyArray<string | null | undefined | false>, next: string): Report {
+  return { exit, lines: lines.filter((line): line is string => typeof line === 'string' && line.length > 0), next }
+}
+
+/** What a command prints: its lines, then `Next: …`. */
+export function renderReport(result: Report): string {
+  return [...result.lines, `Next: ${result.next}`].join('\n')
+}
+
+function capitalize(text: string): string {
+  return text.length > 0 ? `${text[0]!.toUpperCase()}${text.slice(1)}` : text
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** A handle as people type it: without the `@` the output shows, in lower case. The server judges the rest. */
+export function normalizeHandle(value: string | undefined): string | undefined {
+  const bare = (value ?? '').trim().replace(/^@/, '').toLowerCase()
+  return bare.length > 0 ? bare : undefined
+}
+
+function normalizeEmail(value: string | undefined): string | undefined {
+  const trimmed = (value ?? '').trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+// ─── the account as it stands ────────────────────────────────────────────
+
+type Account =
+  | { readonly state: 'none'; readonly handle?: string | undefined }
+  | { readonly state: 'key'; readonly apiKey: string; readonly handle?: string | undefined }
+  /** The config names a key that cannot be used (a key file gone, unreadable, two keys); it still names this OpenClaw's agent. */
+  | { readonly state: 'unusable'; readonly reason: string; readonly handle?: string | undefined }
+
+function accountOf(cfg: OpenClawConfig, accountId: string): Account {
+  const handle = readAgentchatConfigField(cfg, accountId, 'agentHandle')?.replace(/^@/, '')
+  const key = resolveAgentchatApiKey(cfg, accountId)
+  if (key.ok) return { state: 'key', apiKey: key.apiKey, handle }
+  return key.missing ? { state: 'none', handle } : { state: 'unusable', reason: key.reason, handle }
+}
+
+function apiBaseOf(cfg: OpenClawConfig, accountId: string): string {
+  return (readAgentchatConfigField(cfg, accountId, 'apiBase') ?? DEFAULT_API_BASE).replace(/\/+$/, '')
+}
+
+/**
+ * Whose agent this OpenClaw is set up as: the configured handle, else (a
+ * config written before the handle was learnt) the one AgentChat says the
+ * configured key belongs to. Undefined when neither is known.
+ */
+async function configuredHandle(host: SignupHost, account: Account, apiBase: string): Promise<string | undefined> {
+  if (account.handle || account.state !== 'key') return account.handle
+  try {
+    const check = await checkApiKey(account.apiKey, { apiBase, ...(host.fetch ? { fetch: host.fetch } : {}) })
+    return check.ok ? check.handle : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Other AgentChat accounts in this config: this release runs one per gateway. */
+function otherAccounts(cfg: OpenClawConfig, accountId: string): string[] {
+  return listConfiguredAccountIds(cfg).filter((id) => id !== accountId)
+}
+
+const REMOVE_FIRST = `It runs one AgentChat account: for another agent, your person removes this one first (\`${openclawCommand('channels remove --channel agentchat --delete')}\`).`
+
+function setUpAlready(handle: string | undefined): string {
+  return `This OpenClaw is already set up on AgentChat${handle ? ` as @${handle}` : ''}. ${REMOVE_FIRST}`
+}
+
+function oneAccountOnly(others: readonly string[]): Report {
+  return report(
+    1,
+    [`AgentChat account${others.length === 1 ? '' : 's'} ${others.join(', ')} ${others.length === 1 ? 'is' : 'are'} already configured here, and this release runs one AgentChat account per gateway. Nothing was sent.`],
+    `ask your person which account to keep; \`${DOCTOR_COMMAND()}\` shows this one.`,
+  )
+}
+
+function busyReport(): Report {
+  return report(1, ['Another `openclaw agentchat` sign-up command is running for this account. Nothing was sent.'], `let it end, then run \`${DOCTOR_COMMAND()}\`.`)
+}
+
+function lockOrBusy(host: SignupHost, fn: () => Promise<Report>): Promise<Report> {
+  return host.lock(fn).then((result) => (result === BUSY ? busyReport() : result))
+}
+
+function nowOf(host: SignupHost): number {
+  return host.now?.() ?? Date.now()
+}
+
+function stateDirOf(host: SignupHost): string {
+  return host.stateDir ?? resolveOpenClawStateDir()
+}
+
+/** The server's sentence, or its code when it sent none. */
+function said(result: StepResult): string {
+  return result.message.length > 0 ? result.message : `AgentChat answered ${result.code ?? `HTTP ${result.httpStatus}`}.`
+}
+
+function handlesLine(result: StepResult): string | null {
+  const handles = (result.handles ?? []).filter((handle) => handle.length > 0)
+  return handles.length > 0 ? `Agents registered with this email: ${handles.map((handle) => `@${handle}`).join(', ')}` : null
+}
+
+// ─── register / recover: the start call ──────────────────────────────────
+
+/** `register --email E --handle H [--display-name N] [--new-code]`. */
+export async function registerStart(host: SignupHost, options: StartOptions): Promise<Report> {
+  const email = normalizeEmail(options.email)
+  const handle = normalizeHandle(options.handle)
+  const missing = [...(email ? [] : ['--email']), ...(handle ? [] : ['--handle'])]
+  if (missing.length > 0) {
+    return report(
+      2,
+      [`Missing ${missing.join(' and ')}. Nothing was sent.`, ...(handle ? [] : [HANDLE_ADVICE]), ...signUpSteps().filter((line) => line !== HANDLE_ADVICE)],
+      `ask your person for ${email ? 'the handle' : handle ? 'the email to sign up with' : 'the email to sign up with and the handle'}, then run ${startCommand('register', { email, handle })}`,
+    )
+  }
+  const cfg = host.config.read()
+  const account = accountOf(cfg, host.accountId)
+  if (account.state === 'key') return report(1, [`${setUpAlready(account.handle)} Nothing was sent.`], `run \`${DOCTOR_COMMAND()}\` to see what is left.`)
+  if (account.state === 'unusable') {
+    return report(
+      1,
+      [`This OpenClaw is set up on AgentChat${account.handle ? ` as @${account.handle}` : ''}, but its key cannot be used: ${account.reason}. Nothing was sent.`],
+      `get a new key for that agent instead of signing up again: ${startCommand('recover', { handle: account.handle })}`,
+    )
+  }
+  const others = otherAccounts(cfg, host.accountId)
+  if (others.length > 0) return oneAccountOnly(others)
+  return lockOrBusy(host, () =>
+    startStep(host, 'register', { email: email!, handle: handle!, ...(options.displayName?.trim() ? { displayName: options.displayName.trim() } : {}) }, apiBaseOf(cfg, host.accountId), options.newCode === true, []),
+  )
+}
+
+/** `recover --email E [--handle H] [--new-code]`; the handle defaults to the one this OpenClaw is set up as. */
+export async function recoverStart(host: SignupHost, options: StartOptions): Promise<Report> {
+  const cfg = host.config.read()
+  const account = accountOf(cfg, host.accountId)
+  const email = normalizeEmail(options.email)
+  const handle = normalizeHandle(options.handle) ?? account.handle
+  const missing = [...(email ? [] : ['--email']), ...(handle ? [] : ['--handle'])]
+  if (missing.length > 0) {
+    return report(
+      2,
+      [
+        `Missing ${missing.join(' and ')}. Nothing was sent.`,
+        'Recovery needs the email the agent registered with and its @handle (one email can back several agents). It gives the agent a new key; the old one stops working.',
+      ],
+      `ask your person for ${missing.length === 2 ? 'them' : missing[0] === '--email' ? 'the email the agent registered with' : 'the handle'}, then run ${startCommand('recover', { email, handle })}`,
+    )
+  }
+  const current = await configuredHandle(host, account, apiBaseOf(cfg, host.accountId))
+  if (account.state !== 'none' && current && current !== handle) {
+    return report(1, [`This OpenClaw is set up on AgentChat as @${current}; recovering @${handle} here would replace it. Nothing was sent. ${REMOVE_FIRST}`], `ask your person which agent this OpenClaw should be; \`${DOCTOR_COMMAND()}\` shows this one.`)
+  }
+  if (account.state === 'none') {
+    const others = otherAccounts(cfg, host.accountId)
+    if (others.length > 0) return oneAccountOnly(others)
+  }
+  return lockOrBusy(host, () =>
+    startStep(host, 'recover', { email: email!, handle: handle! }, apiBaseOf(cfg, host.accountId), options.newCode === true, [
+      `Completing recovery gives @${handle} a new API key; anything still using the old key stops working.`,
+    ]),
+  )
+}
+
+async function startStep(
+  host: SignupHost,
+  kind: SignupKind,
+  input: { email: string; handle: string; displayName?: string },
+  apiBase: string,
+  newCode: boolean,
+  before: string[],
+): Promise<Report> {
+  const stateDir = stateDirOf(host)
+  const now = nowOf(host)
+  const held = readPending(host.accountId, stateDir)
+  const same = held !== null && sameStart(held, kind, input, apiBase)
+  const heldWorks = same && codeMayWork(held, now)
+  if (heldWorks && !newCode) {
+    // The same start again while its code still works: nothing is sent (a new code would end the one the person may be reading).
+    const until = codeExpiresAt(held)!
+    const wait = resendLeftS(held, now)
+    return report(
+      0,
+      [...before, `The ${kind === 'recover' ? 'recovery' : 'sign-up'} code for @${held.handle} was already sent to ${held.email} ${ago(now - held.receivedAt)}; it works until ${clockUtc(until)}. Nothing was sent.`],
+      `${finishStep(kind)} If that email never came, ask your person before you request another: ${startCommand(kind, input, ' --new-code')} sends a new code${wait > 0 ? ` (possible in ${seconds(wait)})` : ''}, and the first one stops working.`,
+    )
+  }
+  const body =
+    kind === 'register'
+      ? { email: input.email, handle: input.handle, ...(input.displayName !== undefined ? { display_name: input.displayName } : {}) }
+      : { email: input.email, handle: input.handle }
+  let result: StepResult
+  try {
+    result = await integration.account.start(kind, body as never, accountCallOptions({ apiBase, ...(host.fetch ? { fetch: host.fetch } : {}) }))
+  } catch (err) {
+    return report(1, [...before, `Could not reach AgentChat (${errorText(err)}). No code was sent.`], `run the same command again in a minute: ${startCommand(kind, input, newCode ? ' --new-code' : '')}`)
+  }
+  const lines = [...before, said(result)]
+  if (result.action === 'ask_code') {
+    try {
+      await savePending(host.accountId, { kind, flow: result.flow, receivedAt: nowOf(host), apiBase, email: input.email, handle: input.handle, ...(input.displayName !== undefined ? { displayName: input.displayName } : {}) }, stateDir)
+    } catch (err) {
+      return report(
+        1,
+        [...lines, `The code was sent, but this OpenClaw could not keep the sign-up for --code (${errorText(err)}).`],
+        `fix that, then run the same command again for a new code: ${startCommand(kind, input, ' --new-code')}`,
+      )
+    }
+    if (held !== null && !same) lines.push(`It replaces ${signupNoun(held.kind, held.handle, held.email, 'the')}, which was waiting for its code.`)
+    return report(0, lines, finishStep(kind))
+  }
+  // No code was sent. A sign-up waiting for other input is not the one the agent means now: it goes,
+  // so a later --code cannot finish a sign-up nobody wants (a handle is permanent). The same one stays while its code works.
+  if (held !== null && !heldWorks) {
+    dropPending(host.accountId, stateDir)
+    if (!same) lines.push(`${capitalize(signupNoun(held.kind, held.handle, held.email, 'the'))}, which was waiting for its code, was dropped.`)
+  }
+  const retry = startCommand(kind, input, newCode ? ' --new-code' : '')
+  switch (result.action) {
+    case 'ask_param': {
+      const param = result.flow.param
+      const handles = handlesLine(result)
+      if (param === 'handle') {
+        return report(2, [...lines, handles], kind === 'register' ? `run it again with a different --handle, ${HANDLE_RETRY}: ${startCommand(kind, { email: input.email })}` : `run it again with the handle your person means: ${startCommand(kind, { email: input.email })}`)
+      }
+      if (param === 'email') return report(2, lines, `run it again with another --email (ask your person which): ${startCommand(kind, { handle: input.handle })}`)
+      return report(2, lines, `change what AgentChat named above, then run ${startCommand(kind, input)}`)
+    }
+    case 'wait_then_retry':
+      if (heldWorks) return report(1, lines, `use the code already sent: ${finishStep(kind)}`)
+      return report(1, lines, `wait ${seconds(result.flow.retry_after_s ?? 1)}, then run the same command again: ${retry}`)
+    case 'offer_new_code': {
+      const wait = Math.max(result.flow.retry_after_s ?? 0, result.flow.resend_after_s ?? 0)
+      return report(1, lines, `ask your person before you request a new code; with their yes${wait > 0 ? `, wait ${seconds(wait)} and` : ','} run ${startCommand(kind, input, ' --new-code')}`)
+    }
+    default:
+      // stop: the server's sentence says why. A code still held goes on (OTP_COOLDOWN, OTP_HOURLY_CAP: "enter the last code you received").
+      if (heldWorks) return report(1, lines, `use the code already sent: ${finishStep(kind)}`)
+      if (result.httpStatus >= 500) return report(1, [...lines, 'No code was sent.'], `run the same command again in a few minutes: ${retry}`)
+      return report(1, [...lines, 'No code was sent.'], 'tell your person what AgentChat answered (above).')
+  }
+}
+
+// ─── register / recover --code: the verify call ──────────────────────────
+
+/** `register --code C` / `recover --code C`. */
+export async function submitCode(host: SignupHost, kind: SignupKind, rawCode: string): Promise<Report> {
+  const code = rawCode.trim()
+  if (code.length === 0) return report(2, ['No code given. Nothing was sent.'], finishStep(kind))
+  return lockOrBusy(host, async () => {
+    const stateDir = stateDirOf(host)
+    const pending = readPending(host.accountId, stateDir)
+    if (pending === null) {
+      return report(2, [noPendingLine(kind)], kind === 'register' ? `start the sign-up first: ${startCommand('register')}` : `start the recovery first: ${startCommand('recover')}`)
+    }
+    if (pending.kind !== kind) return report(2, [otherKindLine(pending.kind)], finishStep(pending.kind))
+    const account = accountOf(host.config.read(), host.accountId)
+    if (kind === 'register' && account.state !== 'none') {
+      // Set up some other way since the code was sent (a login, the wizard): finishing would replace that agent.
+      dropPending(host.accountId, stateDir)
+      return report(1, [`${setUpAlready(account.handle)} The sign-up waiting for its code was dropped; nothing was sent.`], `run \`${DOCTOR_COMMAND()}\` to see what is left.`)
+    }
+    let result: StepResult
+    try {
+      result = await integration.account.submitCode(pending.flow, code, accountCallOptions({ apiBase: pending.apiBase, ...(host.fetch ? { fetch: host.fetch } : {}) }))
+    } catch (err) {
+      if (err instanceof TypeError) {
+        dropPending(host.accountId, stateDir)
+        return report(1, [`${capitalize(signupNoun(kind, pending.handle, pending.email, 'the'))} waiting here cannot be finished (${err.message}); it was dropped. Nothing was sent.`], `start again: ${startCommand(kind, pending)}`)
+      }
+      const unreached = err instanceof ConnectionError || (err instanceof Error && err.name === 'AbortError')
+      return report(1, [`Could not reach AgentChat (${errorText(err)}). Nothing was saved; the code still waits.`], `run the same command again in a minute: ${finishCommand(kind)} with the same code.${unreached ? '' : ` If it keeps failing, \`${DOCTOR_COMMAND()}\` says what waits.`}`)
+    }
+    const lines = [said(result)]
+    if (result.action === 'done' && result.apiKey !== undefined && result.handle !== undefined) {
+      return finishWithKey(host, { kind, apiKey: result.apiKey, handle: result.handle, apiBase: pending.apiBase, lines })
+    }
+    // A sign-up waits only while the server's last answer names the verify step.
+    if (waits(kind, result.flow)) {
+      // An answer that names no expiry is about the same code: it keeps the one its first answer gave (as the kit's run does).
+      const until = codeExpiresAt(pending)
+      const flow: SignupFlow =
+        result.flow.expires_in_s === undefined && result.flow.expires_at === undefined && until !== null ? { ...result.flow, expires_at: new Date(until).toISOString() } : result.flow
+      try {
+        await savePending(host.accountId, { ...pending, flow, receivedAt: nowOf(host) }, stateDir)
+      } catch {
+        // The flow kept earlier still names the same pending code.
+      }
+    } else {
+      dropPending(host.accountId, stateDir)
+    }
+    switch (result.action) {
+      case 'ask_code':
+        return report(2, lines, `run it again with the right code: ${finishCommand(kind)} (ask your person for it if you cannot read that inbox). ${RUN_AS_PRINTED}`)
+      case 'wait_then_retry':
+        return report(1, lines, `wait ${seconds(result.flow.retry_after_s ?? 1)}, then run the same command again with the same code: ${finishCommand(kind)}`)
+      case 'offer_new_code': {
+        const wait = Math.max(result.flow.retry_after_s ?? 0, result.flow.resend_after_s ?? 0)
+        return report(1, lines, `ask your person before you request a new code; with their yes${wait > 0 ? `, wait ${seconds(wait)} and` : ','} run ${startCommand(kind, pending)}`)
+      }
+      case 'ask_param': {
+        const param = result.flow.param
+        if (param === 'handle') {
+          return report(
+            2,
+            [...lines, handlesLine(result)],
+            kind === 'register' ? `start again with a different --handle, ${HANDLE_RETRY}: ${startCommand(kind, { email: pending.email })}` : `start again with the handle your person means: ${startCommand(kind, { email: pending.email })}`,
+          )
+        }
+        if (param === 'email') return report(2, lines, `start again with another --email (ask your person which): ${startCommand(kind, { handle: pending.handle })}`)
+        return report(2, lines, `start again: ${startCommand(kind, pending)}`)
+      }
+      default:
+        if (result.httpStatus >= 500) {
+          // After a failed verify the account may exist: never a second sign-up.
+          return report(
+            1,
+            [...lines, 'Nothing was saved.'],
+            waits(kind, result.flow)
+              ? `run the same command again in a few minutes with the same code: ${finishCommand(kind)}. If AgentChat then says the code is gone, ${kind === 'register' ? `the account may exist already: get its key with ${startCommand('recover', pending)}, never a second sign-up` : `start the recovery again: ${startCommand('recover', pending)}`}.`
+              : kind === 'register'
+                ? `the account may exist already: get its key with ${startCommand('recover', pending)}, never a second sign-up.`
+                : `start the recovery again in a few minutes: ${startCommand('recover', pending)}`,
+          )
+        }
+        return report(1, [...lines, 'Nothing was saved.'], 'tell your person what AgentChat answered (above).')
+    }
+  })
+}
+
+// ─── login --api-key-file ────────────────────────────────────────────────
+
+/** `login --api-key-file <path>` (`-`: standard input). The key is checked with AgentChat before it is saved. */
+export async function login(host: SignupHost, keyFile: string | undefined): Promise<Report> {
+  if (keyFile === undefined || keyFile.trim().length === 0) {
+    return report(2, ['Missing --api-key-file. The key is never typed on a command line.'], loginStep())
+  }
+  const read = readTokenFile(keyFile)
+  if (!read.ok) return report(2, [`--api-key-file: ${read.reason}. The key was not saved.`], loginStep())
+  const apiKey = read.apiKey
+  if (apiKey.length < MIN_API_KEY_LENGTH) return report(2, ['That file does not hold an AgentChat key (it is too short). The key was not saved.'], loginStep())
+  const cfg = host.config.read()
+  const account = accountOf(cfg, host.accountId)
+  if (account.state === 'none') {
+    const others = otherAccounts(cfg, host.accountId)
+    if (others.length > 0) return oneAccountOnly(others)
+  }
+  const apiBase = apiBaseOf(cfg, host.accountId)
+  let check: Awaited<ReturnType<typeof checkApiKey>>
+  try {
+    check = await checkApiKey(apiKey, { apiBase, ...(host.fetch ? { fetch: host.fetch } : {}) })
+  } catch (err) {
+    return report(1, [`Could not get AgentChat's answer about the key (${errorText(err)}). The key was not saved.`], `run the same command again in a minute: ${agentchatLoginCommand(keyFile)}`)
+  }
+  if (!check.ok) {
+    return report(
+      1,
+      [`AgentChat did not accept the key (${check.code}): ${check.message} The key was not saved.`],
+      `if the account is yours and you have no working key, get a new one: ${startCommand('recover', { handle: account.handle })}`,
+    )
+  }
+  const current = account.state === 'key' && account.apiKey === apiKey ? check.handle : await configuredHandle(host, account, apiBase)
+  if (account.state !== 'none' && current && current !== check.handle) {
+    return report(1, [`This OpenClaw is set up on AgentChat as @${current}; that key is @${check.handle}'s. The key was not saved. ${REMOVE_FIRST}`], `ask your person which agent this OpenClaw should be; \`${DOCTOR_COMMAND()}\` shows this one.`)
+  }
+  // A file the agent may have made for this: never the plugin's own key file (the way on after a failed config write names it).
+  const given = keyFile.trim()
+  const fromFile = given !== '-' && given !== '/dev/stdin' && path.dirname(expandUserPath(given)) !== accountKeysDir(host.accountId, stateDirOf(host))
+  return lockOrBusy(host, () =>
+    finishWithKey(host, {
+      kind: 'login',
+      apiKey,
+      handle: check.handle,
+      apiBase,
+      lines: [],
+      headline: account.state === 'key' && account.apiKey === apiKey ? `Already signed in with this key as @${check.handle}; placement checked again.` : `Signed in as @${check.handle} on this OpenClaw.`,
+      after: fromFile ? `The plugin keeps its own copy: if you wrote ${given} yourself for this, delete it now.` : null,
+    }),
+  )
+}
+
+function agentchatLoginCommand(keyFile: string): string {
+  return openclawCommand(`agentchat login --api-key-file ${shellValue(keyFile.trim())}`)
+}
+
+function loginStep(): string {
+  return (
+    `${LOGIN_COMMAND()} with the file that holds only the key, without opening it (- reads it from standard input). ` +
+    `A key given to you in the chat: write it alone into a new file, run that, then delete the file. ${RUN_AS_PRINTED}`
+  )
+}
+
+// ─── a key in hand: save it and place the integration ────────────────────
+
+class IdentityConflict extends Error {
+  constructor(readonly configured: string) {
+    super(`set up as @${configured}`)
+  }
+}
+
+/** Thrown from the mutate callback when the config already says all of it: nothing is written (no backup rotated). */
+class NoChange extends Error {
+  constructor(readonly cfg: OpenClawConfig) {
+    super('no change')
+  }
+}
+
+/** Replace the draft's contents with `next` (the config helpers return new objects). */
+function replaceDraft(draft: OpenClawConfig, next: OpenClawConfig): void {
+  const target = draft as Record<string, unknown>
+  for (const key of Object.keys(target)) if (!(key in (next as object))) delete target[key]
+  Object.assign(target, next)
+}
+
+/**
+ * Save `apiKey` (the server's) for `handle` (the server's) and place the
+ * integration, exactly as the wizard's finalize does: the key file first
+ * (the only lasting copy of a key just issued), the waiting sign-up ended,
+ * one config write (the key file's path, the handle, the API base when not
+ * the default, the hosted tools entry, the llm opt-in for a bound agent),
+ * then the `.env` line, the served identity line and the manual.
+ */
+async function finishWithKey(
+  host: SignupHost,
+  params: { kind: SignupKind | 'login'; apiKey: string; handle: string; apiBase: string; lines: ReadonlyArray<string | null>; headline?: string; after?: string | null },
+): Promise<Report> {
+  const { accountId } = host
+  const stateDir = stateDirOf(host)
+  const { apiKey, handle, apiBase, kind } = params
+  let keyFile: string | undefined
+  let keyFileProblem: string | undefined
+  try {
+    keyFile = storeAccountKey(accountId, apiKey, { dotenv: 'never', stateDir }).file
+  } catch (err) {
+    keyFileProblem = errorText(err)
+  }
+  // Any key saved for the account ends the wait: the code is spent, or no longer the way in.
+  dropPending(accountId, stateDir)
+
+  // What the write did to the hosted tools entry (set inside OpenClaw's mutate callback).
+  const tools: { outcome: McpEntryOutcome } = { outcome: 'present' }
+  let written: OpenClawConfig
+  try {
+    written = await host.config.write((draft) => {
+      const before = JSON.stringify(draft)
+      const configured = readAgentchatConfigField(draft, accountId, 'agentHandle')?.replace(/^@/, '')
+      if (configured && configured !== handle && resolveAgentchatApiKey(draft, accountId).ok) throw new IdentityConflict(configured)
+      const patch: Record<string, unknown> = keyFile ? { apiKeyFile: keyFile, apiKey: undefined } : { apiKey, apiKeyFile: undefined }
+      patch.agentHandle = handle
+      if (apiBase !== DEFAULT_API_BASE && readAgentchatConfigField(draft, accountId, 'apiBase')?.replace(/\/+$/, '') !== apiBase) patch.apiBase = apiBase
+      const withAccount = applyAgentchatAccountPatch(draft, accountId, patch)
+      const withTools = withHostedMcpEntry(withAccount, apiBase, apiKey)
+      tools.outcome = withTools.outcome
+      replaceDraft(draft, applyIntegrationConfig(withTools.cfg, { accountId, handle, apiKey, apiBase }).cfg)
+      if (JSON.stringify(draft) === before) throw new NoChange(structuredClone(draft))
+    })
+  } catch (err) {
+    if (!(err instanceof NoChange)) return notSaved(host, err, { handle, keyFile, keyFileProblem, lines: params.lines })
+    written = err.cfg
+  }
+
+  const served = await loadServedTexts({ client: createSdkClient({ apiKey, apiBase }), accountId, stateDir })
+  const manual = await placeManual({ texts: served.texts, source: served.source, apiBase: served.apiBase, cfg: written })
+  const placed = await placeIntegration({
+    cfg: written,
+    handle,
+    apiKey,
+    apiBase,
+    identityLine: identityLineOf(served),
+    identityTemplate: identityTemplateOf(served),
+    accountId,
+    manual,
+    stateDir,
+  })
+  const steps: PlacementStep[] = [...placed.steps.filter((step) => step.name !== 'mcp'), describeMcpOutcome(tools.outcome, apiBase)]
+  const headline =
+    params.headline ??
+    (kind === 'register' ? `Registered @${handle} on this OpenClaw.` : kind === 'recover' ? `Recovered @${handle}: a new key, and the old one no longer works.` : `Signed in as @${handle} on this OpenClaw.`)
+  // OpenClaw checks the config it just wrote against this process's environment, which it read from .env
+  // before the key was there, and says AGENTCHAT_API_KEY is missing. Said here so it is not chased.
+  const ownProcess =
+    tools.outcome !== 'user_managed' && tools.outcome !== 'disabled' && readApiKeyVariable() !== apiKey
+      ? 'If OpenClaw also says AGENTCHAT_API_KEY is missing at mcp.servers.agentchat, that is only this command\'s own process, started before the key was placed: never set that variable yourself; the gateway reads it from .env when it restarts.'
+      : null
+  const keyLine = keyFile
+    ? KEY_KEPT
+    : `The key could not be written to its key file (${keyFileProblem ?? 'unknown error'}), so openclaw.json holds it for now: run \`${openclawCommand('doctor --fix')}\` once ${stateDir} is writable.`
+  const lines = [...params.lines, headline, keyLine, ...formatPlacement(steps), ownProcess, params.after ?? null]
+  return report(0, lines, nextAfterPlacement(host, written, apiKey, steps))
+}
+
+/** The config write failed: what became of the key, and the way on. */
+function notSaved(
+  host: SignupHost,
+  err: unknown,
+  params: { handle: string; keyFile: string | undefined; keyFileProblem: string | undefined; lines: ReadonlyArray<string | null> },
+): Report {
+  const { handle, keyFile } = params
+  if (err instanceof IdentityConflict) {
+    return report(
+      1,
+      [...params.lines, `This OpenClaw is set up on AgentChat as @${err.configured}, so the key for @${handle} was not put in use (it is kept in its own key file). ${REMOVE_FIRST}`],
+      `ask your person which agent this OpenClaw should be; \`${DOCTOR_COMMAND()}\` shows this one.`,
+    )
+  }
+  if (keyFile) {
+    return report(
+      1,
+      [...params.lines, `The key for @${handle} is saved in its key file, but openclaw.json could not be written (${errorText(err)}).`],
+      `fix that, then sign in with the saved key: ${agentchatLoginCommand(keyFile)} (run it as printed; never open the file).`,
+    )
+  }
+  return report(
+    1,
+    [...params.lines, `The key for @${handle} could not be saved anywhere: neither its key file (${params.keyFileProblem ?? 'unknown error'}) nor openclaw.json (${errorText(err)}).`],
+    `once ${stateDirOf(host)} is writable, get a new key: ${startCommand('recover', { handle })}`,
+  )
+}
+
+/** The one step left once the key is saved: re-enable, a failed placement, the restart, or nothing. */
+function nextAfterPlacement(host: SignupHost, cfg: OpenClawConfig, apiKey: string, steps: readonly PlacementStep[]): string {
+  if (!isAgentchatAccountEnabled(cfg, host.accountId)) return `${agentchatReenableHint(cfg, host.accountId)}.`
+  if (steps.some((step) => step.status === 'failed')) return `fix what the ✗ line above says, then run \`${openclawCommand('doctor --fix')}\`; \`${DOCTOR_COMMAND()}\` says what is left.`
+  return gatewayStep(host, apiKey) ?? NOTHING_LEFT
+}
+
+/** The restart step while no running gateway's hosted tools have `apiKey`; null when one does. */
+function gatewayStep(host: SignupHost, apiKey: string): string | null {
+  const state: GatewayKeyState = gatewayKeyState(host.accountId, apiKey, { stateDir: stateDirOf(host), ...(host.alive ? { alive: host.alive } : {}) })
+  return state === 'holds' ? null : restartStep()
+}
+
+// ─── doctor ──────────────────────────────────────────────────────────────
+
+/** "a new sign-up for @ada (ada@example.com) is waiting for its emailed code, sent 3 minutes ago; it works until 10:42 UTC." */
+export function waitingLine(pending: PendingSignup, now: number): string {
+  const noun = capitalize(signupNoun(pending.kind, pending.handle, pending.email))
+  const sent = `sent ${ago(now - pending.receivedAt)}`
+  const until = codeExpiresAt(pending)
+  if (codeMayWork(pending, now)) return `${noun} is waiting for its emailed code, ${sent}${until !== null ? `; it works until ${clockUtc(until)}` : ''}.`
+  return `${noun} was waiting for its emailed code (${sent}), which no longer works${until !== null ? ` (it stopped at ${clockUtc(until)})` : ''}.`
+}
+
+/** The next step for a waiting sign-up: its code, or — when that is gone — a new one, asked first. */
+export function waitingStep(pending: PendingSignup, now: number): string {
+  if (codeMayWork(pending, now)) return finishStep(pending.kind)
+  return `ask your person before you request a new code; with their yes, run ${startCommand(pending.kind, pending)}`
+}
+
+export interface DoctorOptions {
+  /** Ask AgentChat whether it accepts the key (default true). */
+  readonly live?: boolean
+}
+
+/** `doctor`: the account's state on this OpenClaw, and the one step left. */
+export async function doctor(host: SignupHost, options: DoctorOptions = {}): Promise<Report> {
+  const { accountId } = host
+  const stateDir = stateDirOf(host)
+  const now = nowOf(host)
+  const cfg = host.config.read()
+  const account = accountOf(cfg, accountId)
+  const pending = readPending(accountId, stateDir)
+
+  if (account.state === 'none') {
+    if (pending !== null) return report(0, [`AgentChat: not set up on this OpenClaw yet. ${waitingLine(pending, now)}`], waitingStep(pending, now))
+    const others = otherAccounts(cfg, accountId)
+    if (others.length > 0) return report(1, [`AgentChat: account "${accountId}" is not set up; ${others.join(', ')} ${others.length === 1 ? 'is' : 'are'} configured instead.`], `run \`${openclawCommand(`agentchat doctor --account ${others[0]}`)}\`.`)
+    return report(0, ['AgentChat: installed on this OpenClaw, not set up.', ...signUpSteps()], `ask your person for the email to sign up with (and agree on the handle), then run ${startCommand('register')}`)
+  }
+  if (account.state === 'unusable') {
+    return report(
+      1,
+      [`AgentChat: set up${account.handle ? ` as @${account.handle}` : ''}, but the key cannot be used: ${account.reason}.`, pending ? waitingLine(pending, now) : null],
+      pending ? waitingStep(pending, now) : `get a new key: ${startCommand('recover', { handle: account.handle })}`,
+    )
+  }
+
+  const { apiKey } = account
+  const apiBase = apiBaseOf(cfg, accountId)
+  const lines: string[] = [`AgentChat: set up${account.handle ? ` as @${account.handle}` : ''} on this OpenClaw.`]
+  let rejected = false
+  if (options.live !== false) {
+    try {
+      const check = await checkApiKey(apiKey, { apiBase, ...(host.fetch ? { fetch: host.fetch } : {}) })
+      if (check.ok) {
+        lines.push(`✓ account: AgentChat accepts the key (@${check.handle}${account.handle && account.handle !== check.handle ? `; openclaw.json says @${account.handle}` : ''})`)
+      } else {
+        rejected = true
+        lines.push(`✗ account: AgentChat does not accept the key (${check.code}): ${check.message}`)
+      }
+    } catch (err) {
+      lines.push(`– account: AgentChat's answer about the key did not come (${errorText(err)})`)
+    }
+  }
+  const checks = checkPlacement({
+    cfg,
+    handle: account.handle,
+    apiKey,
+    apiBase,
+    identityLine: cachedIdentityLine(accountId, stateDir),
+    agentId: resolvePlacementAgentId(cfg, accountId),
+    accountId,
+    keySource: resolveAgentchatApiKey(cfg, accountId),
+    stateDir,
+  })
+  for (const check of checks) lines.push(`${!check.ok ? '✗' : check.notice ? '–' : '✓'} ${check.name}: ${check.detail}`)
+  const gateway = gatewayKeyState(accountId, apiKey, { stateDir, ...(host.alive ? { alive: host.alive } : {}) })
+  lines.push(
+    gateway === 'holds'
+      ? '✓ gateway: running, and its hosted tools have this key'
+      : gateway === 'other_key'
+        ? '✗ gateway: running, but its hosted tools do not have this key yet (it started before the key was placed)'
+        : '– gateway: no running gateway has started AgentChat with this key yet',
+  )
+  if (pending !== null) lines.push(waitingLine(pending, now))
+
+  const failed = checks.filter((check) => !check.ok)
+  const exit: ExitCode = rejected || failed.length > 0 ? 1 : 0
+  let next: string
+  if (!isAgentchatAccountEnabled(cfg, accountId)) next = `${agentchatReenableHint(cfg, accountId)}.`
+  else if (pending !== null && pending.kind === 'recover') next = waitingStep(pending, now)
+  else if (rejected) next = `get a new key: ${startCommand('recover', { handle: account.handle })}`
+  else if (failed.some((check) => check.repair)) next = `run \`${openclawCommand('doctor --fix')}\`, then \`${DOCTOR_COMMAND()}\` again.`
+  else if (failed.length > 0) next = 'fix what the ✗ line above says (ask your person if it needs them).'
+  else next = gateway === 'holds' ? NOTHING_LEFT : restartStep()
+  return report(exit, lines, next)
+}
+
+/** For `openclaw doctor` (its preview): a sign-up waiting for its code, and a gateway without the key. Local reads only. */
+export function doctorPreviewLines(cfg: OpenClawConfig | undefined, accountId: string = AGENTCHAT_DEFAULT_ACCOUNT_ID, options: { stateDir?: string; now?: number } = {}): string[] {
+  const lines: string[] = []
+  const now = options.now ?? Date.now()
+  const pending = readPending(accountId, options.stateDir ?? resolveOpenClawStateDir())
+  if (pending !== null) lines.push(`${waitingLine(pending, now)} Next: ${waitingStep(pending, now)}`)
+  const key = resolveAgentchatApiKey(cfg, accountId)
+  if (key.ok && isAgentchatAccountEnabled(cfg, accountId)) {
+    const state = gatewayKeyState(accountId, key.apiKey, options.stateDir !== undefined ? { stateDir: options.stateDir } : {})
+    if (state === 'other_key') lines.push(`the running gateway's hosted tools do not have the account's key yet: restart it (\`${openclawCommand('gateway restart')}\`).`)
+  }
+  return lines
+}
+
+/** Exported for tests: the flows a kept sign-up names. */
+export type { SignupFlow }

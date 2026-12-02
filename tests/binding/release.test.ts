@@ -7,7 +7,8 @@
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { RELEASE_METHOD, registerReleaseCli, registerReleaseGatewayMethod, releaseLine, releaseTurnFor } from '../../src/binding/release.js'
+import { RELEASE_METHOD, registerReleaseGatewayMethod, releaseLine, releaseTurnFor } from '../../src/binding/release.js'
+import { registerAgentchatCli } from '../../src/binding/cli.js'
 import { accountTurns, findAccountTurns, resetRunningTurnsForTest } from '../../src/integration/running.js'
 
 afterEach(() => resetRunningTurnsForTest())
@@ -54,23 +55,24 @@ describe('the gateway half', () => {
 })
 
 describe('the CLI half', () => {
-  it('registers `openclaw agentchat release <id>` with a parse-time descriptor', () => {
+  it('registers `openclaw agentchat release <id>` beside the setup commands, with a parse-time descriptor', () => {
     const commands: string[] = []
-    const flags: string[] = []
+    const flags: Record<string, string[]> = {}
     const fake = (name: string) => {
       commands.push(name)
-      const cmd = { description: () => cmd, option: (flag: string) => (flags.push(flag), cmd), action: () => cmd, command: (n: string) => fake(n) }
+      flags[name] = []
+      const cmd = { description: () => cmd, option: (flag: string) => (flags[name]!.push(flag), cmd), action: () => cmd, command: (n: string) => fake(n) }
       return cmd
     }
     let options: unknown = null
-    registerReleaseCli({
+    registerAgentchatCli({
       registerCli: ((registrar: (ctx: never) => void, opts: unknown) => {
         options = opts
-        registrar({ program: { command: (n: string) => fake(n) } } as never)
+        registrar({ program: { command: (n: string) => fake(n) }, config: {} } as never)
       }) as never,
     })
-    expect(commands).toEqual(['agentchat', 'release <id>'])
-    expect(flags).toContain('--force')
+    expect(commands).toEqual(['agentchat', 'register', 'login', 'recover', 'doctor', 'release <id>'])
+    expect(flags['release <id>']).toContain('--force')
     expect(options).toMatchObject({ commands: ['agentchat'], descriptors: [{ name: 'agentchat', hasSubcommands: true }] })
   })
 })
