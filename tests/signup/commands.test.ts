@@ -1070,6 +1070,26 @@ describe('doctor', () => {
     expect(listAccountKeyFiles('default')).toEqual([apiKeyFilePathFor('default', KEY_NEW)])
   })
 
+  it('a hand-written or disabled tools entry: doctor never says nothing is left; a hand-written one gets the same step the command gives', async () => {
+    // Set up for real first (key file, .env, identity line), then the person takes the tools entry over, or turns it off.
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    const h = host({ fetch: api.fetch, gateway: gatewayWith(KEY) })
+    await startRegister(api.fetch, {}, h)
+    expect((await submitCode(h.host, 'register', '123456')).next).toBe(NOTHING_LEFT)
+    const placed = h.cfg() as Record<string, unknown>
+    const handWritten = { ...placed, mcp: { servers: { agentchat: { url: 'https://mcp.example.test/agentchat', transport: 'streamable-http', headers: { Authorization: 'Bearer something-else', 'X-AgentChat-Client': 'openclaw' } } } } }
+    const asked: string[] = []
+    const d1 = await doctor(host({ cfg: handWritten, fetch: server([me('ada-research')]).fetch, gateway: () => (asked.push('x'), gatewayWith(KEY)) }).host)
+    expect(d1.next).toBe("mcp.servers.agentchat in openclaw.json is a hand-written entry (left as it is): make sure it sends this account's key, then run `openclaw agentchat doctor`.")
+    // The gateway's answer is about the tools this plugin places, not the person's: not asked.
+    expect(asked).toEqual([])
+    const disabled = structuredClone(placed) as { mcp: { servers: { agentchat: Record<string, unknown> } } }
+    disabled.mcp.servers.agentchat.enabled = false
+    const d2 = await doctor(host({ cfg: disabled as never, fetch: server([me('ada-research')]).fetch }).host)
+    expect(d2.next).not.toBe(NOTHING_LEFT)
+    expect(d2.lines.some((line) => line.startsWith('✗ mcp:'))).toBe(true)
+  })
+
   it('a gateway on another key is named; a key AgentChat turns away points at recovery (exit 1)', async () => {
     const keyFile = writeKeyFile('k2.key', `${KEY}\n`)
     const cfg = withHostedMcpEntry(applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'ada-research' }), API, KEY).cfg as Record<string, unknown>

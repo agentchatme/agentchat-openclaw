@@ -166,9 +166,11 @@ export function cliHost(accountId: string, config: () => OpenClawConfig | undefi
     async gatewayToolsKey(expected?: string): Promise<GatewayToolsKey> {
       if (owner?.state !== 'ours') owner = await gatewayOwner(await import('openclaw/plugin-sdk/config-mutation'), (config() ?? {}) as OpenClawConfig)
       if (owner.state !== 'ours') return { answered: false, reason: owner.reason, retry: owner.retry }
+      // The revisions first, then the tools: "applied" is never fresher than what the tools were seen to send, so a
+      // reload landing between the two calls cannot turn into a restart step it made unneeded.
+      const configApplied = await gatewayConfigApplied()
       const answer = await askGatewayToolsKey()
       if (!answer.answered || (expected !== undefined && answer.key === expected)) return answer
-      const configApplied = await gatewayConfigApplied()
       return configApplied === undefined ? answer : { ...answer, configApplied }
     },
     // Loaded only for a restart step (the CLI runs plugin commands without the plugin runtime, which carries it).

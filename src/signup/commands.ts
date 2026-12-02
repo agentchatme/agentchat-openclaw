@@ -872,6 +872,16 @@ function notSaved(
   )
 }
 
+/** The step for a hand-written `mcp.servers.agentchat`: the person's entry, whose key this plugin does not check. */
+function handWrittenToolsStep(): string {
+  return `mcp.servers.agentchat in openclaw.json is a hand-written entry (left as it is): make sure it sends this account's key, then run \`${DOCTOR_COMMAND()}\`.`
+}
+
+/** The step for a disabled `mcp.servers.agentchat`: the hosted tools are off. */
+function disabledToolsStep(): string {
+  return `mcp.servers.agentchat is disabled in openclaw.json: ask your person to enable it, then run \`${DOCTOR_COMMAND()}\`.`
+}
+
 /** How long a command waits for a running gateway's hosted tools to take up a first key, while the gateway answers. */
 export const FIRST_KEY_PICKUP_MS = 5_000
 /**
@@ -908,8 +918,8 @@ async function nextAfterPlacement(
 ): Promise<string> {
   if (!isAgentchatAccountEnabled(cfg, host.accountId)) return `${agentchatReenableHint(cfg, host.accountId)}.`
   if (steps.some((step) => step.status === 'failed')) return `fix what the ✗ line above says, then run \`${openclawCommand('doctor --fix')}\`; \`${DOCTOR_COMMAND()}\` says what is left.`
-  if (tools === 'user_managed') return `mcp.servers.agentchat in openclaw.json is a hand-written entry (left as it is): make sure it sends this account's key, then run \`${DOCTOR_COMMAND()}\`.`
-  if (tools === 'disabled') return `mcp.servers.agentchat is disabled in openclaw.json: ask your person to enable it, then run \`${DOCTOR_COMMAND()}\`.`
+  if (tools === 'user_managed') return handWrittenToolsStep()
+  if (tools === 'disabled') return disabledToolsStep()
   const expected = keyDigest(apiKey)
   let gateway = await host.gatewayToolsKey(expected)
   const sleep = host.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
@@ -1032,7 +1042,8 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   })
   for (const check of checks) lines.push(`${!check.ok ? '✗' : check.notice ? '–' : '✓'} ${check.name}: ${check.detail}`)
   // The restart question is ours only for the plugin's own tools entry.
-  const toolsOurs = describeMcpEntry(cfg, apiBase, entryKeyAmong(cfg, apiBase, [apiKey, readApiKeyVariable()])) === 'ours'
+  const toolsEntry = describeMcpEntry(cfg, apiBase, entryKeyAmong(cfg, apiBase, [apiKey, readApiKeyVariable()]))
+  const toolsOurs = toolsEntry === 'ours'
   // The gateway is local: asked with --offline too (that skips AgentChat only).
   const gateway: GatewayToolsKey | null = toolsOurs ? await host.gatewayToolsKey(keyDigest(apiKey)) : null
   // Decided only on what the hosted tools send: they have the key, or they do not (the restart step), or the gateway did not say.
@@ -1060,6 +1071,9 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   else if (rejected) next = `get a new key: ${startCommand('recover', { handle: account.handle })}`
   else if (failed.some((check) => check.repair)) next = `run \`${openclawCommand('doctor --fix')}\`, then \`${DOCTOR_COMMAND()}\` again.`
   else if (failed.length > 0) next = 'fix what the ✗ line above says (ask your person if it needs them).'
+  // The tools entry is the person's: what it sends is not this plugin's to judge, and "nothing left" would be a guess.
+  // (A disabled entry is a ✗ placement check, handled above.)
+  else if (toolsEntry === 'user_managed') next = handWrittenToolsStep()
   else if (gateway === null || toolsHaveKey) next = NOTHING_LEFT
   else next = restartStep({ openclawVersion: await host.openclawVersion?.(), ...(gateway.answered ? {} : { unsure: gateway.reason }) })
   return report(exit, lines, next)

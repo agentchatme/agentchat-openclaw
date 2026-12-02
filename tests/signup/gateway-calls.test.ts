@@ -113,9 +113,9 @@ describe('the config write', () => {
     expect(writes).toEqual(['{"marker":1}'])
     expect(calls.map((call) => call.method)).toEqual(['config.get'])
     expect(calls.every((call) => JSON.stringify(call.extra?.scopes) === '["operator.read"]')).toBe(true)
-    // Asked about its tools afterwards: the same gateway, read scope; then whether it still has a config to apply.
+    // Asked about its tools afterwards: the same gateway, read scope; the revisions read before the tools' answer.
     await host.gatewayToolsKey()
-    expect(calls.map((call) => call.method)).toEqual(['config.get', 'agentchat.toolsKey', 'config.get'])
+    expect(calls.map((call) => call.method)).toEqual(['config.get', 'config.get', 'agentchat.toolsKey'])
     expect(calls.some((call) => call.method === 'config.patch')).toBe(false)
   })
 
@@ -130,7 +130,8 @@ describe('the config write', () => {
     calls.length = 0
     answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', configRevisionHash: 'rev-2', appliedConfigHash: 'rev-2' } : { key: DIGEST })
     expect(await host().gatewayToolsKey(DIGEST)).toEqual({ answered: true, key: DIGEST })
-    expect(calls.map((call) => call.method)).toEqual(['config.get', 'agentchat.toolsKey'])
+    // Ownership, then the revisions, then the tools: the revisions are never read after the tools' answer.
+    expect(calls.map((call) => call.method)).toEqual(['config.get', 'config.get', 'agentchat.toolsKey'])
     answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', ...revision } : { key: null })
     // 2026.12.1 before any config is applied: a null applied revision is no claim.
     revision = { configRevisionHash: 'rev-2', appliedConfigHash: null }
