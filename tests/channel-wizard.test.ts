@@ -970,9 +970,10 @@ describe('the closing note', () => {
   it('is true whichever way OpenClaw started the setup: the channel list (`channels add`) or straight to its own questions (`channels add --channel agentchat`)', () => {
     expect(agentchatSetupWizard.completionNote).toEqual({ title: 'AgentChat is ready', lines: [COMPLETION_NOTE_LINE] })
     expect(COMPLETION_NOTE_LINE).toBe(
-      'AgentChat is set up. What OpenClaw asks next is its own setup, not AgentChat\'s: answer as you like, and if it shows the list of channels, choose "Finished" to leave.',
+      'What OpenClaw asks next is its own setup, not AgentChat\'s: answer as you like, and if it shows the list of channels, choose "Finished" to leave.',
     )
-    // Never an instruction that is wrong on one of the paths ("On the next prompt, choose Finished").
-    expect(COMPLETION_NOTE_LINE).not.toMatch(/next prompt/i)
+    // Never an instruction that is wrong on one of the paths ("On the next prompt, choose Finished"), and no claim that
+    // setup succeeded: OpenClaw shows the note after finalize even when nothing was saved.
+    expect(COMPLETION_NOTE_LINE).not.toMatch(/next prompt|is set up/i)
   })
 })

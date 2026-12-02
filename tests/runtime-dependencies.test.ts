@@ -37,3 +37,13 @@ describe('runtime dependencies', () => {
     expect(pkg.bundleDependencies ?? pkg.bundledDependencies).toBeUndefined()
   })
 })
+
+describe('bundled third-party code', () => {
+  it('ships its license: zod is inlined into dist/, so its MIT notice travels in THIRD_PARTY_NOTICES', () => {
+    const files = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { files: string[] }).files
+    expect(files).toContain('THIRD_PARTY_NOTICES')
+    const notices = readFileSync(new URL('../THIRD_PARTY_NOTICES', import.meta.url), 'utf8')
+    expect(notices).toContain('Copyright (c) 2025 Colin McDonnell')
+    expect(notices).toContain('MIT License')
+  })
+})

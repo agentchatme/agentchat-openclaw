@@ -473,9 +473,14 @@ async function saveEnteredKey(cfg: OpenClawConfig, accountId: string, value: unk
   return applyIntegrationConfig(withKey, { accountId, handle, apiKey: key, apiBase: apiBase ?? DEFAULT_API_BASE }).cfg
 }
 
-/** The wizard's last line: true whichever way OpenClaw's channel setup was started. */
+/**
+ * The wizard's last line: true whichever way OpenClaw's channel setup was
+ * started, and whether or not finalize saved a key (OpenClaw shows the note
+ * after finalize either way, 2026.12.1 `src/channels/plugins/setup-wizard.ts:511-515`;
+ * the notes before it say what was saved).
+ */
 export const COMPLETION_NOTE_LINE =
-  'AgentChat is set up. What OpenClaw asks next is its own setup, not AgentChat\'s: answer as you like, and if it shows the list of channels, choose "Finished" to leave.'
+  'What OpenClaw asks next is its own setup, not AgentChat\'s: answer as you like, and if it shows the list of channels, choose "Finished" to leave.'
 
 export const agentchatSetupWizard: ChannelSetupWizard = {
   channel: AGENTCHAT_CHANNEL_ID,
