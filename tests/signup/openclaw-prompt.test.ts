@@ -14,10 +14,10 @@
  *
  * and neither carries a key.
  *
- * Why the gateway: from 2026.12 `openclaw agent --local` loads a channel
- * plugin for discovery only (runtime side effects off,
- * src/plugins/loader-registration-plan.ts:66), so its `registerFull` hooks
- * are not there; the gateway loads it in full.
+ * Why the gateway: on 2026.12.1 a turn run with `openclaw agent --local`
+ * does not get this plugin's prompt hook, grant or not (its hook runner ran
+ * only the bundled memory-core's), while the same turn run by the gateway
+ * does; a person's turns run in the gateway.
  *
  * The grant: OpenClaw 2026.12.1 counts `before_prompt_build` as a
  * conversation hook (src/plugins/hook-types.ts:128-130) and drops it for a
