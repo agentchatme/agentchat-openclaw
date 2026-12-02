@@ -287,6 +287,26 @@ describe("gateway.startAccount — the account's observability settings apply to
     expect(servedLine(quiet.log)).toBeUndefined()
   })
 
+  it('logLevel holds for the plain-text lines too: at error, a start writes no debug, info or warn line', async () => {
+    const shown = ctxFor(cfg, 'default', { logLevel: 'debug', redactKeys: [] })
+    await agentchatGatewayAdapter.startAccount!(shown.ctx as never)
+    expect(shown.log.info.mock.calls.length + shown.log.warn.mock.calls.length).toBeGreaterThan(0)
+
+    const quiet = ctxFor(cfg, 'default', { logLevel: 'error', redactKeys: [] })
+    await agentchatGatewayAdapter.startAccount!(quiet.ctx as never)
+    expect(quiet.log.debug).not.toHaveBeenCalled()
+    expect(quiet.log.info).not.toHaveBeenCalled()
+    expect(quiet.log.warn).not.toHaveBeenCalled()
+  })
+
+  it('a refused start still says so at the default level: an error line is never below it', async () => {
+    const two = { channels: { agentchat: { accounts: { a: { apiKey: KEY }, b: { apiKey: KEY } } } } }
+    const { ctx, log } = ctxFor(two, 'a', { logLevel: 'error', redactKeys: [] })
+    await agentchatGatewayAdapter.startAccount!(ctx as never)
+    expect(log.error).toHaveBeenCalledTimes(1)
+    expect(String(log.error.mock.calls[0]![0])).toMatch(/integration not started — 2 AgentChat accounts are configured/)
+  })
+
   it('redactKeys: a field with one of those names is written as [REDACTED] in OpenClaw\'s log', async () => {
     const { ctx, log } = ctxFor(cfg, 'default', { logLevel: 'info', redactKeys: ['Source'] })
     await agentchatGatewayAdapter.startAccount!(ctx as never)
@@ -295,8 +315,8 @@ describe("gateway.startAccount — the account's observability settings apply to
 })
 
 describe('gateway.startAccount — lifecycle and the gate agent', () => {
-  async function built(cfg: object = { channels: { agentchat: { apiKey: KEY, agentHandle: 'alice' } } }) {
-    const harness = ctxFor(cfg)
+  async function built(cfg: object = { channels: { agentchat: { apiKey: KEY, agentHandle: 'alice' } } }, observability?: Parameters<typeof config>[0]) {
+    const harness = ctxFor(cfg, 'default', observability)
     let setStatusCalls = 0
     const original = harness.ctx.setStatus
     harness.ctx.setStatus = (next: Record<string, unknown>) => {
@@ -332,7 +352,8 @@ describe('gateway.startAccount — lifecycle and the gate agent', () => {
   })
 
   it("a rejected key is one error line and one steady blocked status across the SDK's 10–15 min retries; an accepted HELLO clears it", async () => {
-    const { h, log, status, dispose, setStatusCalls } = await built()
+    // At logLevel debug, so the retries' debug lines are written (at the default, info, they are not).
+    const { h, log, status, dispose, setStatusCalls } = await built(undefined, { logLevel: 'debug', redactKeys: [] })
     const errorLines = () => log.error.mock.calls.map((c) => String(c[0]))
     const warnLines = () => log.warn.mock.calls.map((c) => String(c[0]))
     const debugLines = () => log.debug.mock.calls.map((c) => String(c[0]))

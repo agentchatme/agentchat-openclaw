@@ -11,7 +11,8 @@
  * no sink is given, such as a test harness. The fallback writes one line per
  * entry to stdout: the time, the level, then the message and its fields.
  *
- * Both paths apply the account's `observability` settings the same way:
+ * Both paths, and the plain-text lines the gateway writes to OpenClaw's
+ * sink (`levelledLogSink`), apply the account's `observability` settings:
  *   - `logLevel`: an entry below it is not written (`trace` goes to OpenClaw's
  *     `debug`, as OpenClaw has no `trace`);
  *   - `redactKeys` (`apiKey`, `authorization`, `cookie`, `set-cookie` by
@@ -77,19 +78,42 @@ export function openclawLogger(sink: OpenClawLogSink, settings: LogSettings): Lo
   const enabled = levelGate(settings.level)
   const redact = redactor(settings.redactKeys)
   const at =
-    (level: LogLevel, send: (line: string) => void) =>
+    (level: LogLevel, send: ((line: string) => void) | undefined) =>
     (obj: object, msg?: string): void => {
-      if (enabled(level)) send(formatLogLine(redact(obj), msg))
+      if (send && enabled(level)) send(formatLogLine(redact(obj), msg))
     }
+  const debug = sink.debug ? (line: string) => sink.debug?.(line) : undefined
   const logger: Logger = {
-    trace: at('trace', (line) => sink.debug?.(line)),
-    debug: at('debug', (line) => sink.debug?.(line)),
+    trace: at('trace', debug),
+    debug: at('debug', debug),
     info: at('info', (line) => sink.info(line)),
     warn: at('warn', (line) => sink.warn(line)),
     error: at('error', (line) => sink.error(line)),
     child: () => logger,
   }
   return logger
+}
+
+/**
+ * OpenClaw's sink for the lines the plugin writes as plain text, with the
+ * account's level applied: a call below it does nothing.
+ */
+export function levelledLogSink(sink: OpenClawLogSink, level: LogLevel): OpenClawLogSink {
+  const enabled = levelGate(level)
+  return {
+    debug: (message) => {
+      if (enabled('debug')) sink.debug?.(message)
+    },
+    info: (message) => {
+      if (enabled('info')) sink.info(message)
+    },
+    warn: (message) => {
+      if (enabled('warn')) sink.warn(message)
+    },
+    error: (message) => {
+      if (enabled('error')) sink.error(message)
+    },
+  }
 }
 
 export function createLogger(options: CreateLoggerOptions): Logger {
@@ -136,23 +160,32 @@ export function formatLogLine(obj: object, msg?: string): string {
 /**
  * A JSON-safe copy with every property named in `keys` (any case) replaced,
  * at any depth: plain objects, arrays, and an Error's own fields (written as
- * its type and message, then those fields). A BigInt or a Date becomes a
- * string, so writing a line never throws.
+ * its type and message, then those fields; those two are redacted by name
+ * too). A BigInt or a Date becomes a string, so writing a line never throws.
+ * A function becomes nothing, so an own `toJSON` cannot put back what was
+ * redacted. `[Circular]` marks only a value that contains itself.
  */
 function redactor(keys: readonly string[]): (value: object) => Record<string, unknown> {
   const redact = new Set(keys.map((key) => key.toLowerCase()))
   return (value) => {
-    const seen = new WeakSet<object>()
+    const ancestors = new Set<object>()
     const walk = (node: unknown): unknown => {
       if (typeof node === 'bigint') return node.toString()
+      if (typeof node === 'function') return undefined
       if (node === null || typeof node !== 'object') return node
       if (node instanceof Date) return Number.isNaN(node.getTime()) ? 'Invalid Date' : node.toISOString()
-      if (seen.has(node)) return '[Circular]'
-      seen.add(node)
-      if (Array.isArray(node)) return node.map(walk)
-      const out: Record<string, unknown> = node instanceof Error ? { type: node.name, message: node.message } : {}
-      for (const [key, child] of Object.entries(node)) out[key] = redact.has(key.toLowerCase()) ? REDACTED : walk(child)
-      return out
+      if (ancestors.has(node)) return '[Circular]'
+      ancestors.add(node)
+      try {
+        if (Array.isArray(node)) return node.map(walk)
+        const entries: Array<[string, unknown]> = node instanceof Error ? [['type', node.name], ['message', node.message]] : []
+        entries.push(...Object.entries(node))
+        const out: Record<string, unknown> = {}
+        for (const [key, child] of entries) out[key] = redact.has(key.toLowerCase()) ? REDACTED : walk(child)
+        return out
+      } finally {
+        ancestors.delete(node)
+      }
     }
     return walk(value) as Record<string, unknown>
   }
