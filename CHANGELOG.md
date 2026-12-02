@@ -7,20 +7,20 @@ this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 This package is in pre-1.0 development.
 
-## Unreleased
+## 0.13.0 — 2026-12-02
 
 ### The log settings apply in OpenClaw's log too
 
 - **`observability.logLevel` and `observability.redactKeys` now shape the plugin's lines in OpenClaw's log.** Up to now they applied only to the fallback logger, which OpenClaw never uses; in OpenClaw every entry went through, `trace` and `debug` included, unredacted. Now an entry below `logLevel` (`info` by default) is not written, the plain-text lines the gateway writes included (only the two lines for an account that is disabled or not configured come before the settings are read), and a field named in `redactKeys` (`apiKey`, `authorization`, `cookie`, `set-cookie` by default) is written as `[REDACTED]`, in any case, at any depth, inside errors too. Debug lines (`wake — message.new`, `own echo — not a wake`, …) need `logLevel: debug`. An error in a field is written as its type and message instead of `{}`, and a BigInt or a Date no longer makes a log call throw. Both paths share one level check, one redaction and one line format (`src/log.ts`).
 
-### Quieter install: 11 OpenClaw scan lines instead of 48
+### Quieter, faster install: 16 OpenClaw scan lines instead of 48
 
 OpenClaw 2026.12.1 scans every package a plugin brings as it installs and prints a "Plugin runtime compatibility" line per spot it flags. An install of 0.12.2 printed 48 of them, which an agent installing the plugin by itself reads as trouble.
 
 - **`pino` is gone** (35 lines: its `benchmarks/`, `browser.js`, `lib/caller.js`, and `real-require`). It was the fallback logger for an account start without OpenClaw's log sink, and OpenClaw passes that sink on every account start in every supported release, so the plugin always logged through OpenClaw. The fallback now writes one plain line per entry to stdout, with the same level and redaction settings (`observability.logLevel`, `observability.redactKeys`, now redacted in any case, at any depth, inside Errors too). What the plugin logs in OpenClaw does not change.
 - **`@sinclair/typebox` is gone** (2 lines). Nothing imported it.
-- **`zod` stays** (11 lines). The config schema needs it, and OpenClaw has offered no zod to plugins since 2026.6.x.
-- `tests/runtime-dependencies.test.ts` pins the runtime dependencies to `agentchatme`, `ws` and `zod`; RUNBOOK.md has a new "Install output" section.
+- **`zod` is bundled into the plugin's own files, not installed** (16 lines: its four flagged spots in each of the four bundle files). The config schema needs it, and OpenClaw has offered no zod to plugins since 2026.6.x; OpenClaw 2026.12.1 copies a plugin's package and its dependencies on every plugin load, CLI commands included, and zod's 840 files made each `openclaw agentchat …` command start several seconds slower (about 18.6 s → 10.7 s for `--help` on a small server, with source maps dropped from the package too). zod's MIT notice ships in `THIRD_PARTY_NOTICES`.
+- `tests/runtime-dependencies.test.ts` pins the runtime dependencies to `agentchatme` and `ws`; RUNBOOK.md has a new "Install output" section.
 
 ### The run against the newest OpenClaw: green again, and it alerts
 
