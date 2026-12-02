@@ -133,9 +133,10 @@ export interface ConfigStore {
   read(): OpenClawConfig
   /**
    * One transactional write of `openclaw.json`: `mutate` edits the draft (the
-   * file's own shape) in place, or throws to write nothing. Resolves with how
-   * it was written: through the running gateway (which applies it with a
-   * fresh `.env` read), or to the file when no gateway took it.
+   * file's own shape) in place, or throws to write nothing. Resolves with
+   * 'gateway' when a running gateway that runs this config read it (and the
+   * state-dir `.env` with it) right before the write, so it may take a first
+   * key up with no restart; 'file' when no such gateway answered.
    */
   write(mutate: (draft: OpenClawConfig) => void): Promise<'gateway' | 'file'>
 }
@@ -149,6 +150,8 @@ export interface SignupHost {
   lock<T>(fn: () => Promise<T>): Promise<T | typeof BUSY>
   /** The running gateway's answer: the digest of the key its hosted tools have, or why there was none. */
   gatewayToolsKey(): Promise<GatewayToolsKey>
+  /** The host OpenClaw's version, when it can be read (what the restart step may promise depends on it). */
+  openclawVersion?(): Promise<string | undefined>
   /** `fetch` for every AgentChat call (tests); the global one otherwise. */
   readonly fetch?: typeof fetch
   readonly now?: () => number
@@ -328,11 +331,11 @@ async function settleUncertain(host: SignupHost, pending: PendingSignup, lines: 
     return report(1, [...lines, accountMadeLine(pending.handle)], accountMadeStep(pending))
   }
   if (check.exists === false) {
-    const { uncertain: _uncertain, ...settled } = pending
-    void _uncertain
     // A lost answer to a code that may still work: the same code first (no new email); otherwise a new start, asked first.
+    // The mark stays until AgentChat answers about that code: its verify may still be committing, so a later
+    // "expired" or "handle taken" is checked against the profile again, never read as "pick another handle".
     if (pending.uncertain?.why === 'no_answer' && waits('register', pending.flow) && codeMayWork(pending, nowOf(host))) {
-      await savePending(host.accountId, settled, stateDir).catch(() => undefined)
+      await savePending(host.accountId, pending, stateDir).catch(() => undefined)
       return report(
         1,
         [...lines, `${noAccountLine(pending.handle)} The code may still work.`],
@@ -707,18 +710,18 @@ function withAccountKey(cfg: OpenClawConfig, params: { accountId: string; handle
  * stop at any point:
  *
  * 1. the key file (the only lasting copy of a key just issued) and, when
- *    `.env` holds no AgentChat key yet, its `.env` line: OpenClaw reads the
- *    state-dir `.env` on each config read without overriding a value already
- *    set, so a config written through a running gateway after it resolves
- *    the hosted tools' `${AGENTCHAT_API_KEY}` with no restart (live, lab
- *    2026-12-02, OpenClaw 2026.12.1). A `.env` that holds another key (a
- *    recovery) is rewritten only after the config: the gateway keeps the
- *    variable it has until it restarts;
+ *    `.env` holds no AgentChat key yet, its `.env` line: a running gateway's
+ *    config read loads the state-dir `.env` without overriding a value
+ *    already set, so once the line is there the config write below reaches
+ *    the hosted tools' `${AGENTCHAT_API_KEY}` with no restart (see
+ *    `./cli.ts`). A `.env` that holds another key (a recovery) is rewritten
+ *    only after the config: the gateway keeps the variable it has until it
+ *    restarts;
  * 2. the waiting sign-up marked "key saved" (a stop before the config write
  *    leaves the way on: `login --api-key-file` with that file);
- * 3. one config write, through the running gateway when there is one (the
- *    key file's path, the handle, the API base when not the default, the
- *    hosted tools entry, the llm opt-in);
+ * 3. one config write (the key file's path, the handle, the API base when
+ *    not the default, the hosted tools entry, the llm opt-in), read through
+ *    the running gateway first when one runs this config;
  * 4. the waiting sign-up ended;
  * 5. the `.env` line, the served identity line and the manual, placed from
  *    the runtime config (`${VAR}` and `$include` resolved) with the same
@@ -802,7 +805,8 @@ async function finishWithKey(
   const keyLine = keyFile
     ? KEY_KEPT
     : `The key could not be written to its key file (${keyFileProblem ?? 'unknown error'}), so openclaw.json holds it for now: run \`${openclawCommand('doctor --fix')}\` once ${stateDir} is writable.`
-  // A first key written through the running gateway reaches its hosted tools at once: wait for that before asking for a restart.
+  // A first key, with a gateway that read this config and .env right before the write, reaches the hosted tools when the gateway
+  // takes the change up: wait for that before asking for a restart.
   const next = await nextAfterPlacement(host, runtime, apiKey, steps, tools.outcome, firstPlacement && route === 'gateway')
   return report(0, [...params.lines, headline, keyLine, ...formatPlacement(steps), ownProcess, params.after ?? null], next)
 }
@@ -835,7 +839,7 @@ function notSaved(
   )
 }
 
-/** How long a command waits for a running gateway's hosted tools to take up a first key written through it. */
+/** How long a command waits for a running gateway's hosted tools to take up a first key. */
 export const FIRST_KEY_PICKUP_MS = 10_000
 const PICKUP_POLL_MS = 1_000
 
@@ -858,8 +862,9 @@ async function nextAfterPlacement(
     await sleep(PICKUP_POLL_MS)
     gateway = await host.gatewayToolsKey()
   }
-  if (!gateway.answered) return restartStep(undefined, gateway.reason)
-  return gateway.key === keyDigest(apiKey) ? NOTHING_LEFT : restartStep()
+  if (gateway.answered && gateway.key === keyDigest(apiKey)) return NOTHING_LEFT
+  const openclawVersion = await host.openclawVersion?.()
+  return restartStep({ openclawVersion, ...(gateway.answered ? {} : { unsure: gateway.reason }) })
 }
 
 // ─── doctor ──────────────────────────────────────────────────────────────
@@ -884,7 +889,7 @@ export function waitingStep(pending: PendingSignup, now: number): string {
 }
 
 export interface DoctorOptions {
-  /** Ask AgentChat (the key; whether an open sign-up made its account) and the gateway (default true). */
+  /** Ask AgentChat: the key, and whether an open sign-up made its account (default true). The local gateway is asked either way. */
   readonly live?: boolean
 }
 
@@ -957,11 +962,12 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   for (const check of checks) lines.push(`${!check.ok ? '✗' : check.notice ? '–' : '✓'} ${check.name}: ${check.detail}`)
   // The restart question is ours only for the plugin's own tools entry.
   const toolsOurs = describeMcpEntry(cfg, apiBase, entryKeyAmong(cfg, apiBase, [apiKey, readApiKeyVariable()])) === 'ours'
-  const gateway: GatewayToolsKey | null = toolsOurs && options.live !== false ? await host.gatewayToolsKey() : null
+  // The gateway is local: asked with --offline too (that skips AgentChat only).
+  const gateway: GatewayToolsKey | null = toolsOurs ? await host.gatewayToolsKey() : null
   if (gateway !== null) {
     lines.push(
       !gateway.answered
-        ? `– gateway: did not answer (${gateway.reason}), so whether its hosted tools have this key cannot be told`
+        ? `– gateway: no answer (${gateway.reason}), so whether its hosted tools have this key cannot be told`
         : gateway.key === keyDigest(apiKey)
           ? '✓ gateway: running, and its hosted tools have this key'
           : `✗ gateway: running, but its hosted tools ${gateway.key === null ? 'have no AgentChat key' : 'have another key'} (it read .env before this key was placed)`,
@@ -978,7 +984,7 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   else if (failed.some((check) => check.repair)) next = `run \`${openclawCommand('doctor --fix')}\`, then \`${DOCTOR_COMMAND()}\` again.`
   else if (failed.length > 0) next = 'fix what the ✗ line above says (ask your person if it needs them).'
   else if (gateway === null || (gateway.answered && gateway.key === keyDigest(apiKey))) next = NOTHING_LEFT
-  else next = gateway.answered ? restartStep() : restartStep(undefined, gateway.reason)
+  else next = restartStep({ openclawVersion: await host.openclawVersion?.(), ...(gateway.answered ? {} : { unsure: gateway.reason }) })
   return report(exit, lines, next)
 }
 

@@ -33,22 +33,29 @@ const pending = (over: Partial<PendingSignup> = {}): PendingSignup => ({
 })
 
 describe('the words', () => {
-  it('the restart step is switched by one constant: every route names the person’s two ways, the timing and doctor', () => {
+  it('the restart step is switched by one constant: every route names the person’s two ways and doctor; the timing only where it was seen', () => {
     expect(RESTART_ROUTE).toBe('gateway_tool')
     for (const route of ['gateway_tool', 'agent_command', 'person'] as const) {
-      const text = restartStep(route)
+      const text = restartStep({ route })
       expect(text).toMatch(/^One gateway restart is left: /)
       expect(text).toContain('/restart in a chat with you')
       expect(text).toContain('`openclaw gateway restart`')
-      expect(text).toContain('The restart waits until your current turn ends and takes about a minute')
       expect(text).toContain('`openclaw agentchat doctor` says what is left')
+      // No version, or one before the release where it was seen: no promise about when or how long.
+      expect(text).not.toContain('about a minute')
+      expect(restartStep({ route, openclawVersion: '2026.6.10' })).not.toContain('about a minute')
+      expect(restartStep({ route, openclawVersion: '2026.11.13' })).not.toContain('about a minute')
+      expect(restartStep({ route, openclawVersion: '2026.12.1' })).toContain('The restart waits until your current turn ends and takes about a minute: tell your person before it happens.')
+      expect(restartStep({ route, openclawVersion: '2027.1.2' })).toContain('about a minute')
     }
-    // OpenClaw 2026.12.1 defers the gateway tool: the agent reaches it only through dispatch_action.
-    expect(restartStep('gateway_tool')).toContain('with their yes, you restart it yourself with `dispatch_action` with {"id":"gateway","args":{"action":"restart"}}')
-    expect(restartStep('agent_command')).toContain('you run `openclaw gateway restart` yourself')
-    expect(restartStep('person')).toContain('never restart it yourself')
-    expect(restartStep()).toBe(restartStep(RESTART_ROUTE))
-    expect(restartStep(undefined, 'connect ECONNREFUSED')).toMatch(/^Whether the running gateway's hosted AgentChat tools have the key cannot be told \(the gateway did not answer: connect ECONNREFUSED\)\./)
+    // The gateway tool directly where it is not deferred (2026.6.10 has no dispatch_action); through dispatch_action where it is (2026.12.1).
+    expect(restartStep({ route: 'gateway_tool' })).toContain(
+      'with their yes, you restart it yourself with your gateway tool (action "restart"); if it is deferred, call it through your tool dispatcher with {"id":"gateway","args":{"action":"restart"}}: `dispatch_action` on OpenClaw 2026.10.10 and later, `tool_call` before.',
+    )
+    expect(restartStep({ route: 'agent_command' })).toContain('you run `openclaw gateway restart` yourself')
+    expect(restartStep({ route: 'person' })).toContain('never restart it yourself')
+    expect(restartStep()).toBe(restartStep({ route: RESTART_ROUTE }))
+    expect(restartStep({ unsure: 'no gateway answered' })).toMatch(/^Whether the running gateway's hosted AgentChat tools have the key cannot be told \(no gateway answered\)\. If a gateway runs with this config, one restart is left/)
   })
 
   it('values go into printed commands so they run as printed', () => {
@@ -112,22 +119,48 @@ describe('the sign-up lock', () => {
   const lockFile = () => path.join(dir(), LOCK_FILE)
 
   it('one holder at a time: a live holder makes the next one busy; release frees it, only for its own token', async () => {
-    const first = acquireSignupLock(dir())
+    // Another command (another process id, alive) holds it.
+    const other = { pid: 424_242, alive: () => true }
+    const first = acquireSignupLock(dir(), other)
     expect(first).not.toBe(LOCK_BUSY)
     if (process.platform !== 'win32') expect(fs.statSync(lockFile()).mode & 0o777).toBe(0o600)
-    expect(JSON.parse(fs.readFileSync(lockFile(), 'utf8'))).toMatchObject({ pid: process.pid })
-    expect(acquireSignupLock(dir())).toBe(LOCK_BUSY)
+    expect(JSON.parse(fs.readFileSync(lockFile(), 'utf8'))).toMatchObject({ pid: 424_242 })
+    expect(acquireSignupLock(dir(), { alive: () => true })).toBe(LOCK_BUSY)
     releaseSignupLock(dir(), 'not-the-token')
     expect(fs.existsSync(lockFile())).toBe(true)
     releaseSignupLock(dir(), first as string)
     expect(fs.existsSync(lockFile())).toBe(false)
     // withSignupLock: busy while held, the callback's value otherwise, released after a throw.
-    const held = acquireSignupLock(dir()) as string
-    expect(await withSignupLock(dir(), async () => 'ran')).toBe(LOCK_BUSY)
+    const held = acquireSignupLock(dir(), other) as string
+    expect(await withSignupLock(dir(), async () => 'ran', { alive: () => true })).toBe(LOCK_BUSY)
     releaseSignupLock(dir(), held)
     expect(await withSignupLock(dir(), async () => 'ran')).toBe('ran')
     await expect(withSignupLock(dir(), async () => { throw new Error('boom') })).rejects.toThrow('boom')
     expect(fs.existsSync(lockFile())).toBe(false)
+  })
+
+  it('a lock naming this very process id was left by an earlier process given the same id (a container CLI): taken over at once', () => {
+    fs.mkdirSync(dir(), { recursive: true })
+    fs.writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, process_started_at: 1, taken_at: Date.now(), token: 'killed-command' }), { mode: 0o600 })
+    const token = acquireSignupLock(dir(), { alive: () => true })
+    expect(token).not.toBe(LOCK_BUSY)
+    expect(JSON.parse(fs.readFileSync(lockFile(), 'utf8')).token).toBe(token)
+    releaseSignupLock(dir(), token as string)
+  })
+
+  it('a stale lock another command took over meanwhile is not removed: that command keeps it', () => {
+    fs.mkdirSync(dir(), { recursive: true })
+    fs.writeFileSync(lockFile(), JSON.stringify({ pid: 777_001, process_started_at: 1, taken_at: Date.now(), token: 'dead-holder' }), { mode: 0o600 })
+    // While this command judges the dead holder, another one replaces the lock with its own.
+    const alive = (pid: number) => {
+      if (pid === 777_001) {
+        fs.writeFileSync(lockFile(), JSON.stringify({ pid: 777_002, process_started_at: 1, taken_at: Date.now(), token: 'the-other-command' }), { mode: 0o600 })
+        return false
+      }
+      return true
+    }
+    expect(acquireSignupLock(dir(), { alive })).toBe(LOCK_BUSY)
+    expect(JSON.parse(fs.readFileSync(lockFile(), 'utf8')).token).toBe('the-other-command')
   })
 
   it('a lock whose process is gone, or older than any command runs, is taken over', () => {
@@ -159,7 +192,7 @@ describe('the gateway method that says which key its hosted tools have', () => {
     expect(toolsBearer({})).toBeNull()
   })
 
-  it('answers with digests (never the key): the tools’ bearer from the live config, and the environment’s variable; read scope', () => {
+  it('answers with the digest of the tools’ bearer from the live config (never the key, never the environment’s variable); read scope', () => {
     let registered: { method: string; handler: (o: never) => void; opts: unknown } | null = null
     let liveConfig: unknown = { mcp: { servers: { agentchat: { headers: { Authorization: `Bearer ${KEY}` } } } } }
     registerToolsKeyMethod({
@@ -178,13 +211,18 @@ describe('the gateway method that says which key its hosted tools have', () => {
       delete process.env.AGENTCHAT_API_KEY
       liveConfig = { mcp: { servers: { agentchat: { headers: { Authorization: 'Bearer ${AGENTCHAT_API_KEY}' } } } } }
       registered!.handler({ respond: (...args: unknown[]) => answers.push(args) } as never)
+      // A config read after the change loaded .env into the gateway's environment, but the tools entry is still unresolved:
+      // the tools send no key, whatever the environment holds.
+      process.env.AGENTCHAT_API_KEY = KEY
+      registered!.handler({ respond: (...args: unknown[]) => answers.push(args) } as never)
     } finally {
       if (saved === undefined) delete process.env.AGENTCHAT_API_KEY
       else process.env.AGENTCHAT_API_KEY = saved
     }
     expect(answers).toEqual([
-      [true, { key: keyDigest(KEY), env: keyDigest(KEY) }],
-      [true, { key: null, env: null }],
+      [true, { key: keyDigest(KEY) }],
+      [true, { key: null }],
+      [true, { key: null }],
     ])
     expect(JSON.stringify(answers)).not.toContain(KEY)
   })

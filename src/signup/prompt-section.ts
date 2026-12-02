@@ -33,16 +33,23 @@
  *
  * A grant decides whether OpenClaw runs it at all. 2026.6.10 runs any
  * plugin's `before_prompt_build` unless `hooks.allowPromptInjection` is
- * false. 2026.12.1 counts it as a conversation hook (`src/plugins/
- * hook-types.ts:128-130`): a non-bundled plugin's registration is dropped
- * (`src/plugins/registry-registrars.ts:574-587`) unless the person grants
+ * false. From 2026.8.1 it is a conversation hook (2026.12.1
+ * `src/plugins/hook-types.ts:128-130`): a non-bundled plugin's
+ * registration is dropped (`src/plugins/registry-registrars.ts:574-587`)
+ * unless the person grants
  * `plugins.entries.agentchat.hooks.allowConversationAccess: true` or
- * approves a manifest that declares `contracts.conversationAccess`. This
- * plugin declares no such contract (it reads no conversation); without the
- * grant the section is simply not shown there, and the commands, doctor
- * and the manual carry the same steps. The manifest's
- * `activation.onCapabilities: ["hook"]` has a gateway load the plugin for
- * the hook before the channel is configured.
+ * approves a manifest that declares `contracts.conversationAccess`, and
+ * every gateway load logs a warning telling the operator to grant it
+ * (`src/plugins/registry-state.ts:129`). This plugin declares no such
+ * contract (it reads no conversation) and registers the hook only where it
+ * runs (`promptHookRuns`: before 2026.8.1, or with the grant set, read from
+ * the config the plugin is registered with), so that warning never appears;
+ * granting it later re-registers the plugin with the new config. Without
+ * the grant the section is not shown, and the commands, doctor and the
+ * manual carry the same steps. (2026.8.1 is the first release whose list of
+ * conversation hooks names `before_prompt_build`; 2026.7.35 does not.) The
+ * manifest's `activation.onCapabilities: ["hook"]` has a gateway load the
+ * plugin for the hook before the channel is configured.
  *
  * The section is kept under `SECTION_MAX_CHARS` (1900, Hermes' budget), far
  * below OpenClaw's cut for any real model (a quarter of 200k tokens by
@@ -59,6 +66,7 @@ import { resolveAgentchatApiKey } from '../channel-key.js'
 import { toolsBearer } from '../binding/tools-key.js'
 import { DEFAULT_API_BASE, describeMcpEntry, entryKeyAmong } from '../integration/mcp.js'
 import { readLiveConfig } from '../integration/model.js'
+import { openclawVersionAtLeast } from '../integration/run.js'
 import { resolveOpenClawStateDir } from '../openclaw-layout.js'
 import { waitingLine, waitingStep } from './commands.js'
 import { readPending } from './pending.js'
@@ -111,7 +119,7 @@ export interface SetupSection {
  * config: the `${AGENTCHAT_API_KEY}` as OpenClaw resolved it); undefined
  * when they send none.
  */
-export function setupSection(params: { cfg: unknown; toolsKey: string | null | undefined; stateDir?: string; now?: number }): SetupSection {
+export function setupSection(params: { cfg: unknown; toolsKey: string | null | undefined; stateDir?: string; now?: number; openclawVersion?: string | undefined }): SetupSection {
   const none: SetupSection = { state: 'none', text: '' }
   const cfg = params.cfg as Parameters<typeof resolveAgentchatApiKey>[0]
   const ids = listConfiguredAccountIds(cfg)
@@ -132,7 +140,7 @@ export function setupSection(params: { cfg: unknown; toolsKey: string | null | u
   // The live config is resolved with the variable the gateway holds, which may be the key this one replaced.
   if (describeMcpEntry(cfg, apiBase, entryKeyAmong(cfg, apiBase, [key.apiKey, params.toolsKey])) !== 'ours' || params.toolsKey === key.apiKey) return none
   const handle = readAgentchatConfigField(cfg, accountId, 'agentHandle')?.replace(/^@/, '')
-  return fit('restart_left', `${NAME}: you are set up${handle ? ` as @${handle}` : ''}, but your hosted AgentChat tools do not have the key yet. ${restartStep()}`)
+  return fit('restart_left', `${NAME}: you are set up${handle ? ` as @${handle}` : ''}, but your hosted AgentChat tools do not have the key yet. ${restartStep({ openclawVersion: params.openclawVersion })}`)
 }
 
 /** `text` within the budget, else `brief`, else nothing (OpenClaw would cut it mid-sentence). */
@@ -147,13 +155,42 @@ export function sectionApplies(ctx: { sessionKey?: string | undefined; trigger?:
   return ctx?.trigger === undefined || ctx.trigger === 'user'
 }
 
-/** Register the section on OpenClaw's `before_prompt_build` hook. */
-export function registerSetupSection(api: Pick<OpenClawPluginApi, 'on' | 'config'>): void {
+/** The first release that runs a non-bundled plugin's `before_prompt_build` only with conversation access granted (its prereleases too). */
+export const PROMPT_HOOK_GATED_FROM = '2026.8.1-0'
+
+/**
+ * Would OpenClaw run this plugin's `before_prompt_build`? Before 2026.8.1,
+ * yes; from it, only with `plugins.entries.<id>.hooks.allowConversationAccess`
+ * true. Never where the person turned prompt changes off
+ * (`allowPromptInjection` / `allowPromptModification` false). An unknown
+ * version counts as the newer rule.
+ */
+export function promptHookRuns(openclawVersion: string | undefined, cfg: unknown, pluginId: string = 'agentchat'): boolean {
+  const hooks = (cfg as { plugins?: { entries?: Record<string, { hooks?: Record<string, unknown> } | undefined> } } | undefined)?.plugins?.entries?.[pluginId]?.hooks
+  if (hooks?.allowPromptInjection === false || hooks?.allowPromptModification === false) return false
+  if (openclawVersion !== undefined && !openclawVersionAtLeast(openclawVersion, PROMPT_HOOK_GATED_FROM)) return true
+  return hooks?.allowConversationAccess === true
+}
+
+/** The host's OpenClaw version from the plugin runtime, when it is there. */
+function runtimeVersion(api: Pick<OpenClawPluginApi, 'runtime'>): string | undefined {
+  try {
+    const version = (api.runtime as { version?: unknown } | undefined)?.version
+    return typeof version === 'string' ? version : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Register the section on OpenClaw's `before_prompt_build` hook, where OpenClaw runs it (see `promptHookRuns`). */
+export function registerSetupSection(api: Pick<OpenClawPluginApi, 'on' | 'config' | 'runtime'> & { readonly id?: string }): void {
+  const openclawVersion = runtimeVersion(api)
+  if (!promptHookRuns(openclawVersion, api.config, api.id ?? 'agentchat')) return
   api.on('before_prompt_build', (_event, ctx) => {
     try {
       if (!sectionApplies(ctx)) return undefined
       const cfg = readLiveConfig(api.config).cfg
-      const { text } = setupSection({ cfg, toolsKey: toolsBearer(cfg) })
+      const { text } = setupSection({ cfg, toolsKey: toolsBearer(cfg), openclawVersion })
       return text ? { appendSystemContext: text } : undefined
     } catch {
       return undefined

@@ -7,8 +7,14 @@
  * that process started, when it took the lock, and a random token. A lock
  * whose process is gone is stale and is taken over; so is one older than
  * `STALE_AFTER_MS`, far longer than any sign-up command runs, which also
- * covers a process id reused by an unrelated process. The holder removes it
- * when done, only while it still holds its own token.
+ * covers a process id reused by an unrelated process. A lock naming this
+ * very process id is stale too: this process never takes the lock twice, so
+ * it was left by an earlier process given the same id (a container's CLI
+ * that runs every command as the same pid behind an init). Taking a stale
+ * lock over re-reads it first and removes it only while it still holds the
+ * token judged stale, so a command that took it over a moment earlier keeps
+ * it. The holder removes it when done, only while it still holds its own
+ * token.
  *
  * Local filesystem only. (OpenClaw's own file lock is a private SDK
  * subpath from 2026.12 on, so the plugin keeps this one.)
@@ -62,19 +68,24 @@ function readHolder(file: string): LockHolder | null {
   }
 }
 
-/** Is the lock in `file` held by a live command? An unreadable lock counts as held until it is stale by age. */
-function isStale(file: string, options: LockOptions): boolean {
+/**
+ * The lock in `file`, when no live command holds it: its token (null for an
+ * unreadable one old enough, or one already gone); undefined when it is held.
+ * An unreadable lock counts as held until it is stale by age.
+ */
+function staleToken(file: string, options: LockOptions): string | null | undefined {
   const now = options.now?.() ?? Date.now()
   const holder = readHolder(file)
   if (holder === null) {
     try {
-      return now - fs.statSync(file).mtimeMs > STALE_AFTER_MS
+      return now - fs.statSync(file).mtimeMs > STALE_AFTER_MS ? null : undefined
     } catch {
-      return true
+      return null
     }
   }
-  if (now - holder.takenAt > STALE_AFTER_MS) return true
-  return !(options.alive ?? processAlive)(holder.pid)
+  const ownPid = options.pid ?? process.pid
+  if (now - holder.takenAt > STALE_AFTER_MS || holder.pid === ownPid || !(options.alive ?? processAlive)(holder.pid)) return holder.token
+  return undefined
 }
 
 /** Take the lock: the token, or LOCK_BUSY when a live command holds it. Throws when the directory cannot be written. */
@@ -96,11 +107,16 @@ export function acquireSignupLock(dir: string, options: LockOptions = {}): strin
       return token
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err
-      if (!isStale(file, options)) return LOCK_BUSY
-      try {
-        fs.unlinkSync(file) // stale: its holder is gone
-      } catch {
-        // someone else took it over first; the next try says
+      const stale = staleToken(file, options)
+      if (stale === undefined) return LOCK_BUSY
+      // Removed only while it is still the lock judged stale: another command may have taken it over meanwhile.
+      const current = readHolder(file)
+      if (stale === null ? current === null : current?.token === stale) {
+        try {
+          fs.unlinkSync(file)
+        } catch {
+          // already gone; the next try says
+        }
       }
     }
   }

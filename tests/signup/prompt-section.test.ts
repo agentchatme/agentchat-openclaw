@@ -11,7 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { SECTION_MAX_CHARS, notSetUpBrief, registerSetupSection, sectionApplies, setupSection } from '../../src/signup/prompt-section.js'
+import { SECTION_MAX_CHARS, notSetUpBrief, promptHookRuns, registerSetupSection, sectionApplies, setupSection } from '../../src/signup/prompt-section.js'
 import { savePending } from '../../src/signup/pending.js'
 import { HANDLE_ADVICE, RUN_AS_PRINTED, restartStep } from '../../src/signup/steps.js'
 import { applyAgentchatAccountPatch } from '../../src/channel-account.js'
@@ -161,10 +161,46 @@ describe('which turns get it', () => {
     expect(sectionApplies({ sessionKey: 'agent:main:main', trigger: 'heartbeat' })).toBe(false)
   })
 
+  it('is registered only where OpenClaw runs it, so OpenClaw never warns about a hook it drops', () => {
+    const grant = { plugins: { entries: { agentchat: { hooks: { allowConversationAccess: true } } } } }
+    // Before 2026.8.1 any plugin's before_prompt_build runs; 2026.8.1 and newer (prereleases too) need the conversation-access grant.
+    expect(promptHookRuns('2026.6.10', {})).toBe(true)
+    expect(promptHookRuns('2026.7.35', {})).toBe(true)
+    expect(promptHookRuns('2026.8.1-beta.2', {})).toBe(false)
+    expect(promptHookRuns('2026.8.1', {})).toBe(false)
+    expect(promptHookRuns('2026.12.1', {})).toBe(false)
+    expect(promptHookRuns('2026.12.1', grant)).toBe(true)
+    expect(promptHookRuns(undefined, {})).toBe(false)
+    expect(promptHookRuns(undefined, grant)).toBe(true)
+    // Prompt changes turned off by the person: never, whatever the version.
+    expect(promptHookRuns('2026.6.10', { plugins: { entries: { agentchat: { hooks: { allowPromptInjection: false } } } } })).toBe(false)
+    expect(promptHookRuns('2026.12.1', { plugins: { entries: { agentchat: { hooks: { allowConversationAccess: true, allowPromptModification: false } } } } })).toBe(false)
+    const registered = (version: string, config: unknown) => {
+      const names: string[] = []
+      registerSetupSection({ on: ((name: string) => names.push(name)) as never, config: config as never, runtime: { version } as never })
+      return names
+    }
+    expect(registered('2026.6.10', {})).toEqual(['before_prompt_build'])
+    expect(registered('2026.12.1', {})).toEqual([])
+    expect(registered('2026.12.1', grant)).toEqual(['before_prompt_build'])
+    // A runtime without a readable version (cli-metadata registration throws on any runtime field): the newer rule.
+    const names: string[] = []
+    const runtime = new Proxy({}, { get: () => { throw new Error('runtime unavailable') } })
+    registerSetupSection({ on: ((name: string) => names.push(name)) as never, config: {} as never, runtime: runtime as never })
+    expect(names).toEqual([])
+  })
+
+  it('the restart line says the timing only from the release where it was seen', () => {
+    const OLD = testKey('theoldkey0123456789abcdefg')
+    const cfg = applyAgentchatAccountPatch({ mcp: { servers: { agentchat: { url: `${API}/mcp`, transport: 'streamable-http', headers: { Authorization: `Bearer ${OLD}` } } } } } as never, 'default', { apiBase: API, apiKeyFile: keyFile, agentHandle: 'ada-research' })
+    expect(setupSection({ cfg, toolsKey: OLD, openclawVersion: '2026.6.10' }).text).not.toContain('about a minute')
+    expect(setupSection({ cfg, toolsKey: OLD, openclawVersion: '2026.12.1' }).text).toContain('takes about a minute')
+  })
+
   it('is registered on before_prompt_build and answers with appendSystemContext; it never throws', () => {
     const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {}
     let cfg: unknown = notConfigured()
-    registerSetupSection({ on: ((name: string, handler: never) => (handlers[name] = handler)) as never, get config() { return cfg as never } })
+    registerSetupSection({ on: ((name: string, handler: never) => (handlers[name] = handler)) as never, get config() { return cfg as never }, runtime: { version: '2026.6.10' } as never })
     const handler = handlers.before_prompt_build!
     expect(handler).toBeTypeOf('function')
     const answer = handler({ prompt: 'join AgentChat', messages: [] }, { sessionKey: 'agent:main:main', trigger: 'user' }) as { appendSystemContext?: string }

@@ -597,9 +597,31 @@ describe('register --code', () => {
     expect(result.lines[0]).toMatch(/^Could not reach AgentChat \(.+\)\. Whether the code was used is not known\.$/)
     expect(result.lines[1]).toBe('No account @ada-research was made. The code may still work.')
     expect(result.next).toBe('run the same command again with the same code: openclaw agentchat register --code <code>. If AgentChat says it has expired, ask your person before you request a new code: openclaw agentchat register --email ada@example.com --handle ada-research')
-    expect(readPending('default')!.uncertain).toBeUndefined()
+    // The mark stays until AgentChat answers about that code: the verify may still be committing.
+    expect(readPending('default')!.uncertain).toMatchObject({ why: 'no_answer' })
     const again = await submitCode(h, 'register', '123456')
     expect(again.exit).toBe(0)
+  })
+
+  it('no account yet after a lost answer, then the lost verify commits: the same code says expired, the check finds the account — recover, never a different handle', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), new TypeError('fetch failed'), noProfile(), expired('register'), profile('ada-research')])
+    const { host: h } = await startRegister(api.fetch)
+    const first = await submitCode(h, 'register', '123456')
+    expect(first.lines[1]).toBe('No account @ada-research was made. The code may still work.')
+    const result = await submitCode(h, 'register', '123456')
+    expect(result.lines).toEqual(['That code has expired. Request a new code.', '@ada-research exists on AgentChat: the code most likely created it, but its key did not reach this machine.'])
+    expect(result.next).toMatch(/^get its key with openclaw agentchat recover --email ada@example.com --handle ada-research/)
+    expect(result.next).not.toContain('different --handle')
+    expect(readPending('default')).toBeNull()
+  })
+
+  it('no account yet after a lost answer, and AgentChat then answers about the code (wrong code): the mark goes, the sign-up waits for the right code', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), new TypeError('fetch failed'), noProfile(), wrongCode('register', 'pnd_1', 4)])
+    const { host: h } = await startRegister(api.fetch)
+    await submitCode(h, 'register', '123456')
+    const wrong = await submitCode(h, 'register', '654321')
+    expect(wrong.exit).toBe(2)
+    expect(readPending('default')!.uncertain).toBeUndefined()
   })
 
   it('the lost answer had made the account: the same code then says expired, and the check says recover — never a different handle', async () => {
@@ -895,10 +917,10 @@ describe('doctor', () => {
     expect(before.lines).toContain('✗ gateway: running, but its hosted tools have no AgentChat key (it read .env before this key was placed)')
     expect(before.next).toBe(restartStep())
     expect(before.exit).toBe(0)
-    gateway = { answered: false, reason: 'connect ECONNREFUSED 127.0.0.1:18789' }
+    gateway = { answered: false, reason: 'no gateway answered' }
     const unsure = await doctor(h.host)
-    expect(unsure.lines).toContain('– gateway: did not answer (connect ECONNREFUSED 127.0.0.1:18789), so whether its hosted tools have this key cannot be told')
-    expect(unsure.next).toBe(restartStep(undefined, 'connect ECONNREFUSED 127.0.0.1:18789'))
+    expect(unsure.lines).toContain('– gateway: no answer (no gateway answered), so whether its hosted tools have this key cannot be told')
+    expect(unsure.next).toBe(restartStep({ unsure: 'no gateway answered' }))
     expect(unsure.next).toMatch(/^Whether the running gateway's hosted AgentChat tools have the key cannot be told/)
     gateway = gatewayWith(KEY)
     const after = await doctor(h.host)

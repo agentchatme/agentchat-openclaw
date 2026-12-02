@@ -27,6 +27,7 @@
  */
 
 import { openclawCommand } from '../cli-command.js'
+import { openclawVersionAtLeast } from '../integration/run.js'
 
 export type SignupKind = 'register' | 'recover'
 
@@ -120,11 +121,16 @@ export function signUpSteps(): string[] {
  *
  * - `gateway_tool`: the person restarts it (`/restart` in a chat with the
  *   agent, or `openclaw gateway restart`), or says yes and the agent
- *   restarts it through `dispatch_action` with the `gateway` tool. In
- *   OpenClaw 2026.12.1 `gateway` is a deferred tool: called directly it
- *   fails ("Tool … is deferred … Call dispatch_action with id …"), so the
- *   step names `dispatch_action` exactly. The restart waits until the turn
- *   ends and takes about a minute (live, lab 2026-12-02).
+ *   restarts it with its `gateway` tool (action "restart"). Where that tool
+ *   is deferred (OpenClaw 2026.12.1 by default: called directly it fails,
+ *   "Tool … is deferred … Call dispatch_action with id …"; before, only when
+ *   the person turned Tool Search on) it is called through the tool
+ *   dispatcher, with the same `{"id", "args"}`: `dispatch_action` from
+ *   2026.10.10 (2026.12.1 `src/agents/core-tool-facts.ts:5`), `tool_call`
+ *   before (2026.6.10 `src/agents/tool-search.ts:30`; 2026.10.9 is the last
+ *   with it). On 2026.12.1 the restart waits until the turn ends and takes
+ *   about a minute (live, lab 2026-12-02); that is said only from that
+ *   release on.
  * - `agent_command`: as above, but the agent runs `openclaw gateway
  *   restart` itself when the person says yes.
  * - `person`: only the person restarts it.
@@ -134,28 +140,42 @@ export function signUpSteps(): string[] {
 export type RestartRoute = 'gateway_tool' | 'agent_command' | 'person'
 export const RESTART_ROUTE: RestartRoute = 'gateway_tool'
 
-/** How the agent restarts the gateway with its own tool (OpenClaw's deferred `gateway` tool, through `dispatch_action`). */
-export const DISPATCH_RESTART = '`dispatch_action` with {"id":"gateway","args":{"action":"restart"}}'
+/** How the agent restarts the gateway with its own tool: directly, or, where it is deferred, through the tool dispatcher of its release. */
+export const TOOL_RESTART =
+  'your gateway tool (action "restart"); if it is deferred, call it through your tool dispatcher with {"id":"gateway","args":{"action":"restart"}}: `dispatch_action` on OpenClaw 2026.10.10 and later, `tool_call` before'
 
-/**
- * The restart step, for `route` (default `RESTART_ROUTE`). `unsure`: the
- * running gateway did not answer, so whether it has the key is not known.
- */
-export function restartStep(route: RestartRoute = RESTART_ROUTE, unsure?: string): string {
+/** The first release where the restart was seen to wait for the turn's end and take about a minute (lab, 2026-12-02). */
+export const RESTART_TIMING_SEEN_FROM = '2026.12.1'
+
+export interface RestartStepOptions {
+  /** Default `RESTART_ROUTE`. */
+  readonly route?: RestartRoute
+  /** The running gateway did not answer (why, in this plugin's words), so whether it has the key is not known. */
+  readonly unsure?: string
+  /** The host OpenClaw's version: the timing is said only where it was seen. */
+  readonly openclawVersion?: string | undefined
+}
+
+/** The restart step. */
+export function restartStep(options: RestartStepOptions = {}): string {
+  const { route = RESTART_ROUTE, unsure, openclawVersion } = options
   const restart = `\`${openclawCommand('gateway restart')}\``
   const why =
     unsure === undefined
       ? "One gateway restart is left: the gateway's hosted AgentChat tools still have no key or the old one, and a variable the gateway already has is replaced only when it starts."
-      : `Whether the running gateway's hosted AgentChat tools have the key cannot be told (the gateway did not answer: ${unsure}). If a gateway runs, one restart is left: it reads the key when it starts.`
-  const timing = 'The restart waits until your current turn ends and takes about a minute: tell your person before it happens.'
+      : `Whether the running gateway's hosted AgentChat tools have the key cannot be told (${unsure}). If a gateway runs with this config, one restart is left: it reads the key when it starts.`
+  const timing =
+    openclawVersion !== undefined && openclawVersionAtLeast(openclawVersion, RESTART_TIMING_SEEN_FROM)
+      ? ' The restart waits until your current turn ends and takes about a minute: tell your person before it happens.'
+      : ''
   const after = `Afterwards \`${DOCTOR_COMMAND()}\` says what is left.`
   switch (route) {
     case 'gateway_tool':
-      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or, with their yes, you restart it yourself with ${DISPATCH_RESTART} (the gateway tool is deferred: call it only through dispatch_action). ${timing} ${after}`
+      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or, with their yes, you restart it yourself with ${TOOL_RESTART}.${timing} ${after}`
     case 'agent_command':
-      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or, with their yes, you run ${restart} yourself. ${timing} ${after}`
+      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or, with their yes, you run ${restart} yourself.${timing} ${after}`
     case 'person':
-      return `${why} Ask your person to send /restart in a chat with you, or to run ${restart}; never restart it yourself. ${timing} ${after}`
+      return `${why} Ask your person to send /restart in a chat with you, or to run ${restart}; never restart it yourself.${timing} ${after}`
   }
 }
 

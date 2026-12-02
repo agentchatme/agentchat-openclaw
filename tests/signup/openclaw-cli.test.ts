@@ -26,13 +26,12 @@
  */
 
 import fs from 'node:fs'
-import http from 'node:http'
-import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { servedTextsFor, identityLineFor } from '../helpers/texts.js'
+import { identityLineFor } from '../helpers/texts.js'
+import { fakeAgentchat, type FakeAgentchat } from './fake-agentchat.js'
 import { testKey } from '../helpers/keys.js'
 import { OPENCLAW_VERSION, RUN_TIMEOUT_MS, buildPlugin, runOpenClaw, type Run } from './real-openclaw.js'
 
@@ -45,41 +44,9 @@ let home: string
 let stateDir: string
 let workspace: string
 let configPath: string
-let api: http.Server
+let api: FakeAgentchat
 let apiBase: string
-const requests: Array<{ method: string; path: string; body: unknown; authorization: string | undefined }> = []
-
-/** AgentChat, on loopback: register, verify, the key check and the served texts. */
-function agentchat(): http.Server {
-  const json = (res: http.ServerResponse, status: number, body: unknown) => {
-    res.writeHead(status, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(body))
-  }
-  const pending = { status: 'pending', pending_id: 'pnd_contract', expires_in_s: 600, code_length: 6, attempts: 0, max_attempts: 5, resend_after_s: 60 }
-  return http.createServer((req, res) => {
-    let raw = ''
-    req.on('data', (chunk) => (raw += chunk))
-    req.on('end', () => {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : null
-      requests.push({ method: req.method ?? 'GET', path: url.pathname, body, authorization: req.headers.authorization })
-      if (req.method === 'POST' && url.pathname === '/v1/register') {
-        return json(res, 200, { message: `We sent a 6-digit code to ${String(body?.email)}. It expires in 10 minutes.`, version: 1, flow: 'register', next_step: 'verify', ...pending })
-      }
-      if (req.method === 'POST' && url.pathname === '/v1/register/verify') {
-        if (body?.code !== CODE) {
-          return json(res, 400, { code: 'INVALID_CODE', message: "That code didn't work. Check the code and try again.", details: { version: 1, flow: 'register', next_step: 'verify', ...pending, attempts: 1, param: 'code' } })
-        }
-        return json(res, 201, { agent: { handle: HANDLE }, api_key: KEY, message: `Email verified. Logged in as @${HANDLE}.`, version: 1, flow: 'register', next_step: 'done', status: 'approved' })
-      }
-      if (req.method === 'GET' && url.pathname === '/v1/agents/me') {
-        return req.headers.authorization === `Bearer ${KEY}` ? json(res, 200, { handle: HANDLE }) : json(res, 401, { code: 'UNAUTHORIZED', message: 'Invalid API key' })
-      }
-      if (req.method === 'GET' && url.pathname === '/v1/texts') return json(res, 200, servedTextsFor(HANDLE))
-      return json(res, 404, { code: 'NOT_FOUND', message: 'not here' })
-    })
-  })
-}
+let requests: FakeAgentchat['requests']
 
 function openclaw(...args: string[]): Promise<Run> {
   return runOpenClaw(home, stateDir, args)
@@ -107,9 +74,9 @@ beforeAll(async () => {
   workspace = path.join(home, 'workspace')
   fs.mkdirSync(stateDir, { recursive: true })
   fs.mkdirSync(workspace, { recursive: true })
-  api = agentchat()
-  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve))
-  apiBase = `http://127.0.0.1:${(api.address() as AddressInfo).port}`
+  api = await fakeAgentchat({ key: KEY, handle: HANDLE, code: CODE })
+  apiBase = api.apiBase
+  requests = api.requests
   configPath = path.join(stateDir, 'openclaw.json')
   fs.writeFileSync(
     configPath,
@@ -118,7 +85,7 @@ beforeAll(async () => {
 }, RUN_TIMEOUT_MS)
 
 afterAll(async () => {
-  await new Promise<void>((resolve) => (api ? api.close(() => resolve()) : resolve()))
+  await api?.close()
   for (const dir of [pluginDir, home]) if (dir) fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -186,7 +153,9 @@ describe(`the setup commands in OpenClaw ${OPENCLAW_VERSION}'s own CLI`, () => {
       expect(checked.status, `${checked.stdout}\n${checked.stderr}`).toBe(0)
       expect(checked.stdout).toContain(`AgentChat: set up as @${HANDLE} on this OpenClaw.`)
       expect(checked.stdout).toContain(`✓ account: AgentChat accepts the key (@${HANDLE})`)
-      expect(checked.stdout).toMatch(/– gateway: did not answer \(.+\), so whether its hosted tools have this key cannot be told/)
+      // No gateway runs here: said in this plugin's words, never OpenClaw's error text.
+      expect(checked.stdout).toContain('– gateway: no answer (this command has no way in: no gateway token or password is configured, and this device is not paired), so whether its hosted tools have this key cannot be told')
+      expect(`${checked.stdout}${checked.stderr}`).not.toMatch(/requires credentials|Fix:|requestId/)
       expect(checked.stdout).toContain("Next: Whether the running gateway's hosted AgentChat tools have the key cannot be told")
 
       // login with the same key: idempotent.

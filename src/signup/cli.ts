@@ -4,29 +4,48 @@
  * plugin's `openclaw agentchat` command.
  *
  * The CLI is its own process (not the gateway). The config is read as
- * OpenClaw loaded it for the command (`registerCli`'s `config`). It is
- * written through the running gateway when there is one (`config.patch`,
- * so a first key reaches the hosted tools with no restart), else through
- * OpenClaw's own transactional file writer (`mutateConfigFile` from
+ * OpenClaw loaded it for the command (`registerCli`'s `config`) and written
+ * with OpenClaw's own transactional file writer (`mutateConfigFile` from
  * `openclaw/plugin-sdk/config-mutation`, on the file's source shape, so a
- * `${VAR}` reference is never materialised into `openclaw.json`); both are
- * loaded only when a command runs. The commands that change the sign-up state hold
- * the account's sign-up lock (`./lock.ts`): a second one running at the
- * same time is told so, never interleaved. Whether the running gateway's
- * hosted tools have the key is asked of the gateway (`../binding/tools-key.ts`).
+ * `${VAR}` reference is never materialised into `openclaw.json`). A running
+ * gateway takes the change up from the file (its config watcher).
+ *
+ * The gateway is only ever asked to read, with `operator.read` (see
+ * `../binding/tools-key.ts`): never `config.patch`, which needs
+ * `operator.admin`. A CLI device is often paired for reading only (a silent
+ * local pairing grants what its first call asked), the plugin SDK offers no
+ * way to know its scopes before a call, and asking for more leaves a pending
+ * scope upgrade in `openclaw devices list`. Instead, right before the write,
+ * the command reads the config through the gateway (`config.get`): it
+ * proves the gateway runs this config file (path and hash, as OpenClaw's
+ * own CLI checks before it routes a change: 2026.12.1
+ * `src/cli/config-cli-owner-patch.ts:183-191`), and the gateway's config
+ * read loads the state-dir `.env` into its environment without overriding
+ * a variable it has (2026.12.1 `src/config/io.snapshot.ts:101`,
+ * `src/infra/dotenv.ts`). A first key's `.env` line, written before, is then
+ * in the gateway's environment when its watcher applies the new
+ * `mcp.servers.agentchat`, so the hosted tools resolve it with no restart.
+ * 2026.6.10 loads `.env` on its own reload as well. Either way the command
+ * then asks the gateway which key its tools send, and says what it answered.
+ *
+ * The commands that change the sign-up state hold the account's sign-up
+ * lock (`./lock.ts`): a second one running at the same time is told so,
+ * never interleaved.
  *
  * Every command prints its report, then `Next: …` (stdout when it did what
  * was asked, stderr otherwise) and sets the exit code: 0 done, 2 an input
  * to change, 1 anything else. Nothing here prints or logs a key.
  */
 
+import fs from 'node:fs'
+import path from 'node:path'
+
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/channel-core'
 
 import { integrationStateDir } from '../integration/state.js'
 import { BUSY, doctor, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from './commands.js'
 import { LOCK_BUSY, withSignupLock } from './lock.js'
-import { createMergePatch } from './merge-patch.js'
-import { askGatewayToolsKey } from '../binding/tools-key.js'
+import { askGatewayToolsKey, callGatewayRead, gatewayNoAnswer, type GatewayToolsKey } from '../binding/tools-key.js'
 import { DOCTOR_COMMAND, RUN_AS_PRINTED, finishCommand } from './steps.js'
 
 /** The part of a Commander command these commands use (OpenClaw hands the plugin its own Commander). */
@@ -37,66 +56,74 @@ export interface CliCommand {
   action(fn: (...args: any[]) => void | Promise<void>): CliCommand
 }
 
-/**
- * Write the config through the running gateway: `config.patch` (OpenClaw's
- * own route for `openclaw config set` / `mcp set` while a gateway owns the
- * state dir: 2026.12.1 `src/cli/config-cli-owner-patch.ts:206`; the handler
- * is `src/gateway/server-methods/config.ts:794`, `:773` in 2026.6.10). The
- * gateway applies it with a fresh config read, which loads the state-dir
- * `.env` first, so a hosted tools entry added this way resolves a first key
- * at once. The patch is the RFC 7396 difference between the file as read
- * and the change, against its hash. 'unreachable' when there is no gateway
- * to take it (or it refused): the caller writes the file instead.
- */
-async function writeThroughGateway(
-  mutation: typeof import('openclaw/plugin-sdk/config-mutation'),
-  mutate: (draft: OpenClawConfig) => void,
-): Promise<'written' | 'unreachable'> {
-  const { callGatewayFromCli } = await import('openclaw/plugin-sdk/gateway-runtime')
-  const call = (method: string, params: unknown) => callGatewayFromCli(method, { timeout: String(GATEWAY_WRITE_TIMEOUT_MS) }, params, { progress: false })
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    // The revision the gateway holds: its config.patch takes only a change made against it (as OpenClaw's own CLI does).
-    let owner: { hash?: unknown }
+/** One file, however it is spelled (a symlinked state dir, a relative path). */
+function samePath(a: string, b: string): boolean {
+  const real = (file: string) => {
     try {
-      owner = (await call('config.get', {})) as { hash?: unknown }
+      return fs.realpathSync.native(file)
     } catch {
-      return 'unreachable' // no gateway to take it
-    }
-    const { snapshot } = await mutation.readConfigFileSnapshotForWrite()
-    const previous = (snapshot.sourceConfig ?? {}) as OpenClawConfig
-    const draft = structuredClone(previous)
-    mutate(draft) // throws to write nothing (no change, another agent's account)
-    const patch = createMergePatch(previous, draft)
-    if (patch === undefined) return 'written'
-    try {
-      await call('config.patch', {
-        raw: JSON.stringify(patch),
-        ...(typeof owner.hash === 'string' && owner.hash ? { baseHash: owner.hash } : {}),
-        note: 'openclaw agentchat: the AgentChat account and its hosted tools',
-      })
-      return 'written'
-    } catch (err) {
-      // Changed between the two reads: once more against the new revision; anything else is the file's to take.
-      if (attempt === 0 && /changed since last load/i.test(err instanceof Error ? err.message : String(err))) continue
-      return 'unreachable'
+      return path.resolve(file)
     }
   }
-  return 'unreachable'
+  return real(a) === real(b)
 }
 
-/** How long a command waits for the running gateway to take a config change. */
-const GATEWAY_WRITE_TIMEOUT_MS = 15_000
+/** A plain sha256 of the file (2026.6.10 on both sides); 2026.12.1's gateway answers a keyed digest instead, which only it can make. */
+const PLAIN_HASH = /^[0-9a-f]{64}$/i
+
+/**
+ * Does the gateway that answered run this command's config? Its `config.get`
+ * names the file it read, which must be this command's (OpenClaw's own CLI
+ * compares the same before it routes a change to the gateway: 2026.12.1
+ * `src/cli/config-cli-owner-patch.ts:183-191`); where both sides give the
+ * file's plain hash, that must match too. Another profile's gateway on the
+ * port is not this config's: what it says about its tools is not about this
+ * account.
+ */
+export function gatewayRunsConfig(remote: unknown, local: { readonly path: string; readonly hash?: string | undefined }): boolean {
+  const answer = (remote ?? {}) as { path?: unknown; hash?: unknown }
+  if (typeof answer.path !== 'string' || !samePath(answer.path, local.path)) return false
+  if (typeof answer.hash === 'string' && typeof local.hash === 'string' && PLAIN_HASH.test(answer.hash) && PLAIN_HASH.test(local.hash)) return answer.hash === local.hash
+  return true
+}
+
+export type GatewayOwner = { readonly state: 'ours' } | { readonly state: 'none' | 'other'; readonly reason: string }
+
+/** How long a command waits for the running gateway's config read. */
+const OWNER_TIMEOUT_MS = 10_000
+
+/**
+ * Read the config through the gateway (`config.get`, `operator.read`) and
+ * compare it with this command's file. A remote gateway (`gateway.mode:
+ * remote`) never runs this machine's file: it is not asked.
+ */
+async function gatewayOwner(mutation: typeof import('openclaw/plugin-sdk/config-mutation'), cfg: OpenClawConfig): Promise<GatewayOwner> {
+  if ((cfg as { gateway?: { mode?: unknown } }).gateway?.mode === 'remote') {
+    return { state: 'other', reason: 'this OpenClaw talks to a remote gateway, which does not run this config file' }
+  }
+  let remote: unknown
+  try {
+    remote = await callGatewayRead('config.get', {}, OWNER_TIMEOUT_MS)
+  } catch (err) {
+    return { state: 'none', reason: gatewayNoAnswer(err) }
+  }
+  const { snapshot } = await mutation.readConfigFileSnapshotForWrite()
+  return gatewayRunsConfig(remote, { path: snapshot.path, hash: snapshot.hash })
+    ? { state: 'ours' }
+    : { state: 'other', reason: 'the gateway that answered runs another config file (another profile on the same port)' }
+}
 
 /** The host the commands run with in OpenClaw's CLI. */
 export function cliHost(accountId: string, config: () => OpenClawConfig | undefined): SignupHost {
+  let owner: GatewayOwner | null = null
   return {
     accountId,
     config: {
       read: () => (config() ?? {}) as OpenClawConfig,
       async write(mutate) {
         const mutation = await import('openclaw/plugin-sdk/config-mutation')
-        if ((await writeThroughGateway(mutation, mutate)) === 'written') return 'gateway'
-        // No gateway took it: the file directly (the next gateway start reads .env and the config together).
+        // Right before the write: a gateway that runs this config reads it (and the state-dir .env with it).
+        owner = await gatewayOwner(mutation, (config() ?? {}) as OpenClawConfig)
         await mutation.mutateConfigFile({
           base: 'source',
           afterWrite: { mode: 'auto' },
@@ -104,14 +131,26 @@ export function cliHost(accountId: string, config: () => OpenClawConfig | undefi
             mutate(draft)
           },
         })
-        return 'file'
+        return owner.state === 'ours' ? 'gateway' : 'file'
       },
     },
     async lock<T>(fn: () => Promise<T>): Promise<T | typeof BUSY> {
       const result = await withSignupLock(integrationStateDir(accountId), fn)
       return result === LOCK_BUSY ? BUSY : result
     },
-    gatewayToolsKey: askGatewayToolsKey,
+    async gatewayToolsKey(): Promise<GatewayToolsKey> {
+      if (owner?.state !== 'ours') owner = await gatewayOwner(await import('openclaw/plugin-sdk/config-mutation'), (config() ?? {}) as OpenClawConfig)
+      if (owner.state !== 'ours') return { answered: false, reason: owner.reason }
+      return askGatewayToolsKey()
+    },
+    // Loaded only for a restart step (the CLI runs plugin commands without the plugin runtime, which carries it).
+    async openclawVersion() {
+      try {
+        return (await import('openclaw/plugin-sdk/agent-harness-runtime')).OPENCLAW_VERSION
+      } catch {
+        return undefined
+      }
+    },
   }
 }
 

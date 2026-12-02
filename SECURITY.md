@@ -94,7 +94,10 @@ the API base, and, between saving a key and the config taking it, the key
 file's path — never a key), and `signup.lock` beside it (a process id, its
 start time, a random token). A running gateway answers which key its hosted
 tools send (gateway method `agentchat.toolsKey`, scope `operator.read`)
-with the first 16 hex of its sha256 — never the key. These commands take a
+with the first 16 hex of its sha256 — never the key. The setup commands ask
+the gateway only to read (`operator.read`: `config.get`, `agentchat.toolsKey`)
+and never change its config through it, so they never ask for, or leave a
+pending request for, more access. These commands take a
 key only from a file or standard input (`login --api-key-file`) or from
 AgentChat's answer (`--code`), never from the command line, and print it
 nowhere, errors included. The section the plugin adds to the agent's
