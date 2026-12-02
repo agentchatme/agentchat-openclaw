@@ -146,22 +146,35 @@ export const TOOL_RESTART =
 
 /** The first release where the restart was seen to wait for the turn's end and take about a minute (lab, 2026-12-02). */
 export const RESTART_TIMING_SEEN_FROM = '2026.12.1'
+/** The first release where a plugin installed while the gateway runs was seen swapped in once no agent turn held it (lab, 2026-12-02). */
+export const PLUGIN_SWAP_SEEN_FROM = '2026.12.1'
 
 export interface RestartStepOptions {
   /** Default `RESTART_ROUTE`. */
   readonly route?: RestartRoute
   /** The running gateway did not answer (why, in this plugin's words), so whether it has the key is not known. */
   readonly unsure?: string
+  /**
+   * The running gateway answered but does not know this plugin's question: it
+   * still runs an earlier release of the plugin, or has not loaded it. First
+   * the next turn, then the restart: a release installed while the gateway
+   * runs is swapped in once no agent turn holds the plugin (2026.12.1, lab
+   * 2026-12-02: seven seconds after the turn that ran the install ended, no
+   * restart). Takes precedence over `unsure`.
+   */
+  readonly earlierRelease?: boolean
   /** The host OpenClaw's version: the timing is said only where it was seen. */
   readonly openclawVersion?: string | undefined
 }
 
 /** The restart step. */
 export function restartStep(options: RestartStepOptions = {}): string {
-  const { route = RESTART_ROUTE, unsure, openclawVersion } = options
+  const { route = RESTART_ROUTE, unsure, earlierRelease = false, openclawVersion } = options
   const restart = `\`${openclawCommand('gateway restart')}\``
-  const why =
-    unsure === undefined
+  const seenSwap = openclawVersion !== undefined && openclawVersionAtLeast(openclawVersion, PLUGIN_SWAP_SEEN_FROM)
+  const why = earlierRelease
+    ? `The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it. ${seenSwap ? 'On this OpenClaw a release installed while the gateway runs is swapped in once no agent turn holds the plugin, so end your current turn without a reload or restart' : 'End your current turn'}, and run \`${DOCTOR_COMMAND()}\` in your next turn. If it still says this then, one gateway restart is left: the gateway loads the installed release when it starts.`
+    : unsure === undefined
       ? "One gateway restart is left: the gateway's hosted AgentChat tools still have no key or the old one, and a variable the gateway already has is replaced only when it starts."
       : `Whether the running gateway's hosted AgentChat tools have the key cannot be told (${unsure}). If a gateway runs with this config, one restart is left: it reads the key when it starts.`
   const timing =

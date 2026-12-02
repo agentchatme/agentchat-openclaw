@@ -42,7 +42,7 @@ vi.mock('openclaw/plugin-sdk/config-mutation', () => ({
   },
 }))
 
-import { askGatewayToolsKey, gatewayNoAnswer, keyDigest } from '../../src/binding/tools-key.js'
+import { askGatewayToolsKey, gatewayNoAnswer, keyDigest, UNKNOWN_QUESTION } from '../../src/binding/tools-key.js'
 import { addReleaseCommand, releaseFailure } from '../../src/binding/release.js'
 import { cliHost, gatewayRunsConfig, type CliCommand } from '../../src/signup/cli.js'
 
@@ -83,14 +83,26 @@ describe('asking the gateway which key its tools send', () => {
     expect(JSON.stringify(result)).not.toMatch(/requestId|4f3c2b1a|pairing required|scope upgrade/)
   })
 
+  it('a gateway that asks for operator.admin does not know the question (2026.12.1: an earlier plugin release still loaded), never device pairing', async () => {
+    // What a 2026.12.1 gateway answered while it still ran 0.12.2, after `plugins install --force` of 0.13.0 from the agent's turn (lab, 2026-12-02).
+    answer = () => Object.assign(new Error('missing scope: operator.admin'), { gatewayCode: 'FORBIDDEN' })
+    expect(await askGatewayToolsKey()).toEqual({ answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' })
+    // The structured form OpenClaw's gateway protocol also carries.
+    answer = () => Object.assign(new Error('forbidden'), { gatewayCode: 'FORBIDDEN', details: { code: 'MISSING_SCOPE', missingScope: 'operator.admin', requiredScopes: ['operator.admin'] } })
+    expect(await askGatewayToolsKey()).toEqual({ answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' })
+    // The scope this method does need, refused: a device to approve, as before.
+    answer = () => Object.assign(new Error('missing scope: operator.read'), { gatewayCode: 'FORBIDDEN' })
+    expect(await askGatewayToolsKey()).toEqual({ answered: false, reason: 'it did not let this command ask (device pairing)', retry: 'never' })
+    // `release` does need operator.admin: there the same answer still names the device to approve.
+    expect(releaseFailure(Object.assign(new Error('missing scope: operator.admin'), { gatewayCode: 'FORBIDDEN' }))).toContain('It needs this device approved for operator.admin')
+  })
+
   it('names the kind of failure, nothing more', () => {
     expect(gatewayNoAnswer(new Error('connect ECONNREFUSED 127.0.0.1:18789'))).toBe('no gateway answered')
     expect(gatewayNoAnswer(new Error('gateway closed (1006 abnormal closure): no close reason'))).toBe('no gateway answered')
     expect(gatewayNoAnswer(new Error('gateway timeout after 5000ms'))).toBe('it did not answer in time')
     // A gateway that does not know the question: another plugin release, or (before 2026.8.1) the plugin's runtime not loaded until set up.
-    expect(gatewayNoAnswer(Object.assign(new Error('unknown method: agentchat.toolsKey'), { gatewayCode: 'INVALID_REQUEST' }))).toBe(
-      "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)",
-    )
+    expect(gatewayNoAnswer(Object.assign(new Error('unknown method: agentchat.toolsKey'), { gatewayCode: 'INVALID_REQUEST' }))).toBe(UNKNOWN_QUESTION)
     expect(gatewayNoAnswer(new Error('unauthorized: gateway token mismatch'))).toBe("it refused this command's gateway credentials")
     // What OpenClaw throws before any connection when no gateway is set up here (no token, no paired device).
     const noCredentials = Object.assign(

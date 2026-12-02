@@ -945,7 +945,13 @@ async function nextAfterPlacement(
       (gateway.answered && (gateway.key !== null || gateway.configApplied === true)) || reloadMode === 'off'
     if (!settled && (gateway.answered || gateway.retry !== 'never')) return mayTakeUpStep()
   }
-  return restartStep({ openclawVersion, ...(gateway.answered ? {} : { unsure: gateway.reason }) })
+  return gatewayRestartStep(gateway, openclawVersion)
+}
+
+/** The restart step for what the gateway said: it has another key or none, it runs an earlier release of this plugin, or it did not answer. */
+function gatewayRestartStep(gateway: GatewayToolsKey, openclawVersion: string | undefined): string {
+  if (gateway.answered) return restartStep({ openclawVersion })
+  return gateway.retry === 'brief' ? restartStep({ openclawVersion, earlierRelease: true }) : restartStep({ openclawVersion, unsure: gateway.reason })
 }
 
 // ─── doctor ──────────────────────────────────────────────────────────────
@@ -1055,7 +1061,9 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   if (gateway !== null) {
     lines.push(
       !gateway.answered
-        ? `– gateway: no answer (${gateway.reason}), so whether its hosted tools have this key cannot be told`
+        ? gateway.retry === 'brief'
+          ? "– gateway: running, but it does not know this plugin's question yet (an earlier release of the AgentChat plugin, or not loaded yet), so whether its hosted tools have this key cannot be told"
+          : `– gateway: no answer (${gateway.reason}), so whether its hosted tools have this key cannot be told`
         : toolsHaveKey
           ? '✓ gateway: running, and its hosted tools have this key'
           : `✗ gateway: running, but its hosted tools ${gateway.key === null ? 'have no AgentChat key' : 'have another key'} (it read .env before this key was placed)`,
@@ -1075,7 +1083,7 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   // (A disabled entry is a ✗ placement check, handled above.)
   else if (toolsEntry === 'user_managed') next = handWrittenToolsStep()
   else if (gateway === null || toolsHaveKey) next = NOTHING_LEFT
-  else next = restartStep({ openclawVersion: await host.openclawVersion?.(), ...(gateway.answered ? {} : { unsure: gateway.reason }) })
+  else next = gatewayRestartStep(gateway, await host.openclawVersion?.())
   return report(exit, lines, next)
 }
 

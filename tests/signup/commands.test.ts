@@ -36,7 +36,7 @@ import { HANDLE_ADVICE, NOTHING_LEFT, RUN_AS_PRINTED, mayTakeUpStep, restartStep
 import { applyAgentchatAccountPatch, readAgentchatConfigField } from '../../src/channel-account.js'
 import { readAgentchatApiKey } from '../../src/channel-key.js'
 import { apiKeyFilePathFor, resetTokenFileReadsForTest } from '../../src/credentials/key-file.js'
-import { keyDigest, type GatewayToolsKey } from '../../src/binding/tools-key.js'
+import { keyDigest, UNKNOWN_QUESTION, type GatewayToolsKey } from '../../src/binding/tools-key.js'
 import { listAccountKeyFiles } from '../../src/credentials/key-file.js'
 import { dotEnvPath, readApiKeyFromDotEnv } from '../../src/integration/placement.js'
 import { AUTH_HEADER_TEMPLATE, withHostedMcpEntry } from '../../src/integration/mcp.js'
@@ -1034,6 +1034,27 @@ describe('doctor', () => {
     expect(after.lines).toContain('✓ gateway: running, and its hosted tools have this key')
     expect(after.next).toBe(NOTHING_LEFT)
     expectNoKey(after, h.cfg(), KEY)
+  })
+
+  it('a gateway that still runs an earlier plugin release (an update from the agent’s own turn): said as that, the next turn first, the restart only then — never device pairing', async () => {
+    let gateway: GatewayToolsKey = gatewayWith(KEY)
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY), me('ada-research'), me('ada-research'), me('ada-research')])
+    const h = host({ fetch: api.fetch, gateway: () => gateway, openclawVersion: '2026.12.1' })
+    await startRegister(api.fetch, {}, h)
+    await submitCode(h.host, 'register', '123456')
+    gateway = { answered: false, reason: UNKNOWN_QUESTION, retry: 'brief' }
+    const stale = await doctor(h.host)
+    expect(stale.lines).toContain("– gateway: running, but it does not know this plugin's question yet (an earlier release of the AgentChat plugin, or not loaded yet), so whether its hosted tools have this key cannot be told")
+    expect(stale.next).toBe(restartStep({ openclawVersion: '2026.12.1', earlierRelease: true }))
+    expect(stale.next).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. On this OpenClaw a release installed while the gateway runs is swapped in once no agent turn holds the plugin, so end your current turn without a reload or restart, and run `openclaw agentchat doctor` in your next turn\. If it still says this then, one gateway restart is left/)
+    expect(stale.next).not.toMatch(/pairing/)
+    expect(stale.exit).toBe(0)
+    // Where the swap was not seen, no claim about it: the next turn, then the restart.
+    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. End your current turn, and run `openclaw agentchat doctor` in your next turn\./)
+    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).not.toMatch(/swapped/)
+    // Once the gateway swaps the release in, its tools answer with the key: nothing left.
+    gateway = gatewayWith(KEY)
+    expect((await doctor(h.host)).next).toBe(NOTHING_LEFT)
   })
 
   it('a first key from inside the agent’s turn (2026.12.1): "may", not a promise; doctor decides only on what the tools send, so it converges', async () => {
