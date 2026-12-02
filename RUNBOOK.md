@@ -49,7 +49,12 @@ Lines that mean the integration is not doing its job:
 - `integration blocked — …` (warn) — the server rejected the key; the SDK retries a fresh HELLO every 10–15 min; see `blocked` below.
 - `manual: stale (have X, served Y; last sync: …)`, `manual: only the copy bundled with the plugin …`, `manual: … this plugin leaves it alone …`, `manual: … over OpenClaw's skill-file limit …`, `manual: … is an agentchat skill in the … folder, which OpenClaw loads ahead of the managed copy …` (warn) — the agent is not reading the served manual; see "The manual" below.
 
-## Log lines worth grepping (per account, `component=integration` / `component=socket` / `component=texts`)
+## Log lines worth grepping
+
+What a line carries depends on where the plugin writes it:
+
+- **In OpenClaw** (every real install): OpenClaw's channel log for `agentchat` (`src/gateway/server-channels.ts`, `ensureChannelLog`: the `channels` subsystem's `agentchat` child; the gateway's console prints each line as `[agentchat] …`). A line is the message, then the entry's own fields as `key=value`. The component fields (`component=integration`, `component=socket`, `accountId=…`) are not added on this path; lines the gateway writes as plain text start with `[agentchat:<account>]` instead. Grep for the message text in the table below.
+- **The fallback logger** (no OpenClaw log sink, such as a test harness), on stdout: `<time> <LEVEL> <message> plugin=@agentchatme/openclaw`, then `component=integration accountId=<account>` for the receive loop's lines or `component=socket` for the socket's (the gateway's own lines carry neither), then the entry's own fields.
 
 The plugin writes into OpenClaw's log at the account's `channels.agentchat.observability.logLevel` (`info` by default) and redacts the fields named in `observability.redactKeys`. Lines marked (debug) appear only with `logLevel: debug` (or `trace`), and when OpenClaw's own log keeps debug lines. Only "account disabled — skipping start" and "account not configured — skipping start" come before the account's settings are read, so they are written at any level.
 
