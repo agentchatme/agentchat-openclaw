@@ -18,6 +18,21 @@ name: OpenClaw latest
 # due (from 2027-02-01, the test for the old setting names; ci.yml goes red
 # with it). GitHub turns scheduled workflows off after 60 days without
 # activity in a public repository; the Actions tab then shows it disabled.
+#
+# Four checks, each run once the install worked, whatever the others did, so
+# one red step never hides another: the plugin's suite; the tests of how
+# OpenClaw stores hosted AgentChat calls (tests/integration/openclaw-*.test.ts:
+# they run OpenClaw's own code, found by tests/helpers/openclaw-internals.mjs,
+# and its openclaw-internals test says when a release moved that code, which
+# is the harness, not the plugin); the type-check; the build. The last two
+# need OpenClaw's zod in the tree first: when that step fails (OpenClaw left
+# the plugin's zod range), it is the red step, and they are skipped.
+#
+# Alerting: a red scheduled run opens one issue, or comments on the open one,
+# and the next green scheduled run closes it (.github/scripts/nightly-issue.sh,
+# with the workflow's token; no secret). A dispatch reports only with
+# report_issue, to its own "dispatch test" issue, so it never closes the real
+# one. Pull requests and pushes report on the commit, not in an issue.
 
 on:
   pull_request:
@@ -33,11 +48,17 @@ on:
         type: string
         required: true
         default: latest
+      report_issue:
+        description: "Open, update or close the dispatch-test issue for this run, as a scheduled run does its own"
+        type: boolean
+        required: false
+        default: false
 
-# One group per ref and OpenClaw spec: a manual run for `beta` neither cancels
-# nor waits behind the daily `latest` run.
+# One group per event, ref and OpenClaw spec: a manual run for `beta` neither
+# cancels nor waits behind the daily `latest` run, and a push to main never
+# displaces the scheduled run (and its report).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.openclaw || 'latest' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.openclaw || 'latest' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -48,6 +69,8 @@ jobs:
     name: openclaw@${{ inputs.openclaw || 'latest' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.openclaw.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -102,6 +125,7 @@ jobs:
       # nothing is committed. `--ignore-scripts`: the plugin's own `prepare`
       # must not build here (the Build step does, after the zod step below).
       - name: Install, with that release as the dev dependency
+        id: install
         env:
           VERSION: ${{ steps.openclaw.outputs.version }}
         run: |
@@ -119,8 +143,16 @@ jobs:
       # its own (toJSONSchema through `_zod`, then the schema's `safeParse`);
       # the generated-schema test checks the result against
       # openclaw.plugin.json.
-      - name: Test (the plugin's zod next to OpenClaw's)
-        run: pnpm run test
+      - name: Test (the plugin's suite, its zod next to OpenClaw's)
+        run: pnpm exec vitest run --exclude 'tests/integration/openclaw-*.test.ts'
+
+      # The rows OpenClaw itself stores for hosted calls, and the plugin's
+      # count of them. A red step: either OpenClaw stores them differently
+      # (the plugin's count may be wrong on this release), or the harness lost
+      # track of OpenClaw's code (the openclaw-internals test names what moved).
+      - name: Test (how OpenClaw stores hosted calls, through its own code)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm exec vitest run tests/integration/openclaw-
 
       # Then one zod in the tree, OpenClaw's, for the type-check and the
       # d.ts build. buildChannelConfigSchema's parameter is typed with
@@ -131,6 +163,8 @@ jobs:
       # range the plugin publishes; outside it the plugin's install would not
       # share a major with OpenClaw, which needs a decision, not a green run.
       - name: Use OpenClaw's zod in this tree
+        id: zod
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           set -euo pipefail
           VERSIONS="$(node -e '
@@ -157,7 +191,39 @@ jobs:
           fi
 
       - name: Type-check
+        if: ${{ !cancelled() && steps.zod.outcome == 'success' }}
         run: pnpm run type-check
 
       - name: Build
+        if: ${{ !cancelled() && steps.zod.outcome == 'success' }}
         run: pnpm run build
+
+  report:
+    name: Open, update or close the nightly issue
+    needs: openclaw-latest
+    # Also after a failed or timed-out job; never for a run that was itself
+    # cancelled (a newer run in the concurrency group superseded it).
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.report_issue) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_RESULT: ${{ needs.openclaw-latest.result }}
+          OPENCLAW_SPEC: ${{ inputs.openclaw || 'latest' }}
+          OPENCLAW_VERSION: ${{ needs.openclaw-latest.outputs.version }}
+        run: bash .github/scripts/nightly-issue.sh

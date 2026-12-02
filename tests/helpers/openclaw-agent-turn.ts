@@ -5,7 +5,8 @@
  * turn whose model is a scripted OpenAI-compatible server and whose
  * `agentchat` MCP server answers, fails or returns large results as told.
  * The stored session is then read back with OpenClaw's own `sessions.get`
- * reader (./openclaw-read-session.mjs). Only the model and the MCP server
+ * reader (./openclaw-read-session.mjs, an internal: ./openclaw-internals.mjs
+ * finds it, or fails naming it). Only the model and the MCP server
  * are fakes; nothing reaches the network beyond 127.0.0.1, and the turn's
  * HOME and state dir are scratch directories.
  */
@@ -19,7 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import type { InstalledOpenClaw } from './openclaw-session.js'
+import type { InstalledOpenClaw } from './openclaw-internals.mjs'
 
 export interface AgentTurnPlan {
   /** The tool calls the model makes in its first response (it stops after the results). */
@@ -104,7 +105,7 @@ export async function runAgentTurn(openclaw: InstalledOpenClaw, plan: AgentTurnP
     const listed = parseJson(sessions, 'openclaw sessions') as { path: string; sessions: Array<{ key: string; sessionId: string }> }
     const session = listed.sessions.find((entry) => entry.key === SESSION_KEY)
     if (!session) throw new Error(`the turn's session is not in the store: ${JSON.stringify(listed).slice(0, 500)}`)
-    const read = await run([reader, join(openclaw.dir, 'dist'), session.key, session.sessionId, listed.path, String(limit)], env, home)
+    const read = await run([reader, openclaw.dir, session.key, session.sessionId, listed.path, String(limit)], env, home)
     if (read.code !== 0) throw new Error(`reading the session failed: ${read.stderr.slice(-2000)}`)
     return { rows: parseJson(read, 'the session read') as Record<string, unknown>[], offeredTools }
   } finally {

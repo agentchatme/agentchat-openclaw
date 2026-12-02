@@ -8,23 +8,23 @@
  * in-process runtime that answers, fails or throws) and the model (a stream
  * that asks for the calls, then stops). No network, no gateway.
  *
- * None of these are public plugin-sdk exports, so they are found in the
- * installed `dist` by OpenClaw's own source markers (`//#region <src path>`)
- * and the names its chunks export. A release that moves or renames one fails
- * here, loudly: the row shapes the plugin counts are then unverified.
+ * Most of these are not public plugin-sdk exports. Every one is found through
+ * ./openclaw-internals.mjs: the public plugin SDK where the release exports it
+ * there, else the built chunk labelled with its source file. A release that
+ * moves or renames one fails there, loudly, naming it: the row shapes the
+ * plugin counts are then unverified.
  */
 
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+
+import { loadOpenClawInternal, versionAtLeast, type InstalledOpenClaw } from './openclaw-internals.mjs'
+
+export { versionAtLeast, type InstalledOpenClaw }
 
 export type HostedOutcome = 'ok' | 'server_error' | 'throws'
-
-export interface InstalledOpenClaw {
-  readonly dir: string
-  readonly version: string
-}
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 
@@ -32,60 +32,6 @@ export function installedOpenClaw(): InstalledOpenClaw {
   const dir = realpathSync(join(repoRoot, 'node_modules', 'openclaw'))
   const { version } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { version: string }
   return { dir, version }
-}
-
-/** `a >= b` for OpenClaw's `YYYY.M.N` versions (a prerelease suffix is ignored). */
-export function versionAtLeast(a: string, b: string): boolean {
-  const parse = (v: string) => (v.split('-')[0] ?? '').split('.').map((part) => Number(part))
-  const [x, y] = [parse(a), parse(b)]
-  for (let i = 0; i < Math.max(x.length, y.length); i += 1) {
-    const d = (x[i] ?? 0) - (y[i] ?? 0)
-    if (d !== 0) return d > 0
-  }
-  return true
-}
-
-class Dist {
-  private readonly files: string[]
-  private readonly sources = new Map<string, string>()
-
-  constructor(private readonly dir: string) {
-    this.files = readdirSync(dir).filter((file) => file.endsWith('.js') || file.endsWith('.mjs'))
-  }
-
-  /** The export `name` of the chunk that holds OpenClaw's `src` file `region`. */
-  async load<T>(region: string, name: string): Promise<T> {
-    const marker = `//#region ${region}\n`
-    for (const file of this.files) {
-      const source = this.source(file)
-      if (!source.includes(marker)) continue
-      const alias = exportedAs(source, name)
-      if (!alias) continue
-      const module = (await import(pathToFileURL(join(this.dir, file)).href)) as Record<string, unknown>
-      if (module[alias] !== undefined) return module[alias] as T
-    }
-    throw new Error(`OpenClaw ${this.dir}: no chunk for ${region} exports ${name} — the release moved it; the transcript row shapes are unverified`)
-  }
-
-  private source(file: string): string {
-    let source = this.sources.get(file)
-    if (source === undefined) {
-      source = readFileSync(join(this.dir, file), 'utf8')
-      this.sources.set(file, source)
-    }
-    return source
-  }
-}
-
-/** The local name a chunk's final `export { local as alias, … }` gives `name`. */
-function exportedAs(source: string, name: string): string | undefined {
-  const statement = [...source.matchAll(/export\s*\{([^}]*)\}\s*;?\s*$/gm)].pop()
-  if (!statement?.[1]) return undefined
-  for (const part of statement[1].split(',')) {
-    const [local, alias] = part.trim().split(/\s+as\s+/)
-    if (local === name) return alias ?? local
-  }
-  return undefined
 }
 
 type Message = Record<string, unknown>
@@ -144,18 +90,14 @@ export interface HostedCallsOptions {
  * message the session stored, in order.
  */
 export async function runHostedCalls(openclaw: InstalledOpenClaw, calls: ReadonlyArray<{ tool: string; outcome: HostedOutcome }>, options: HostedCallsOptions = {}): Promise<Message[]> {
-  const dist = new Dist(join(openclaw.dir, 'dist'))
-  const materialize = await dist.load<(params: unknown) => Promise<{ tools: Array<{ name: string }>; dispose?: () => Promise<void> }>>(
-    'src/agents/agent-bundle-mcp-materialize.ts',
-    'materializeBundleMcpToolsForRun',
-  )
-  const toToolDefinitions = await dist.load<(tools: unknown[]) => unknown[]>('src/agents/agent-tool-definition-adapter.ts', 'toToolDefinitions')
-  const createAgentSession = await dist.load<(options: unknown) => Promise<{ session: Session }>>('src/agents/sessions/sdk.ts', 'createAgentSession')
-  const SessionManager = await dist.load<{ inMemory(cwd: string): unknown }>('src/agents/sessions/session-manager.ts', 'SessionManager')
-  const SettingsManager = await dist.load<{ inMemory(settings: unknown): unknown }>('src/agents/sessions/settings-manager.ts', 'SettingsManager')
-  const ModelRegistry = await dist.load<{ inMemory(auth: unknown): unknown }>('src/agents/sessions/model-registry.ts', 'ModelRegistry')
-  const AuthStorage = await dist.load<{ inMemory(): unknown }>('src/agents/sessions/auth-storage.ts', 'AuthStorage')
-  const DefaultResourceLoader = await dist.load<new (options: unknown) => { reload(): Promise<void> }>('src/agents/sessions/resource-loader.ts', 'DefaultResourceLoader')
+  const materialize = await loadOpenClawInternal<(params: unknown) => Promise<{ tools: Array<{ name: string }>; dispose?: () => Promise<void> }>>(openclaw, 'materializeBundleMcpToolsForRun')
+  const toToolDefinitions = await loadOpenClawInternal<(tools: unknown[]) => unknown[]>(openclaw, 'toToolDefinitions')
+  const createAgentSession = await loadOpenClawInternal<(options: unknown) => Promise<{ session: Session }>>(openclaw, 'createAgentSession')
+  const SessionManager = await loadOpenClawInternal<{ inMemory(cwd: string): unknown }>(openclaw, 'SessionManager')
+  const SettingsManager = await loadOpenClawInternal<{ inMemory(settings: unknown): unknown }>(openclaw, 'SettingsManager')
+  const ModelRegistry = await loadOpenClawInternal<{ inMemory(auth: unknown): unknown }>(openclaw, 'ModelRegistry')
+  const AuthStorage = await loadOpenClawInternal<{ inMemory(): unknown }>(openclaw, 'AuthStorage')
+  const DefaultResourceLoader = await loadOpenClawInternal<new (options: unknown) => { reload(): Promise<void> }>(openclaw, 'DefaultResourceLoader')
 
   const outcomes = new Map(calls.map((call) => [call.tool, call.outcome]))
   const catalog = {
@@ -187,12 +129,12 @@ export async function runHostedCalls(openclaw: InstalledOpenClaw, calls: Readonl
   const materialized = await materialize({ runtime: server })
   const dispatcher = versionAtLeast(openclaw.version, '2026.10.10') ? 'dispatch_action' : 'tool_call'
   let tools: Array<{ name: string }> = materialized.tools
-  if (options.toolSearch) tools = await withToolSearch(dist, openclaw, tools)
+  if (options.toolSearch) tools = await withToolSearch(openclaw, tools)
   const resourceLoader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), extensionFactories: [] })
   await resourceLoader.reload()
   let sessionManager = SessionManager.inMemory(dir)
   if (options.guard) {
-    const guardSessionManager = await dist.load<(manager: unknown, options: unknown) => unknown>('src/agents/session-tool-result-guard-wrapper.ts', 'guardSessionManager')
+    const guardSessionManager = await loadOpenClawInternal<(manager: unknown, options: unknown) => unknown>(openclaw, 'guardSessionManager')
     sessionManager = guardSessionManager(sessionManager, { runId: RUN_ID, sessionKey: 'agent:main:subagent:agentchat-wake-transcript-test', agentId: 'main' })
   }
   const { session } = await createAgentSession({
@@ -243,15 +185,15 @@ export async function runHostedCalls(openclaw: InstalledOpenClaw, calls: Readonl
 export const RUN_ID = 'run_transcript_test'
 
 /** The hosted tools behind Tool Search, as `src/agents/tool-search.ts` sets it up on the installed release. */
-async function withToolSearch(dist: Dist, openclaw: InstalledOpenClaw, tools: Array<{ name: string }>): Promise<Array<{ name: string }>> {
-  const createToolSearchCatalogRef = await dist.load<() => unknown>('src/agents/tool-search.ts', 'createToolSearchCatalogRef')
-  const applyToolSearchCatalog = await dist.load<(params: unknown) => { tools: Array<{ name: string }> }>('src/agents/tool-search.ts', 'applyToolSearchCatalog')
+async function withToolSearch(openclaw: InstalledOpenClaw, tools: Array<{ name: string }>): Promise<Array<{ name: string }>> {
+  const createToolSearchCatalogRef = await loadOpenClawInternal<() => unknown>(openclaw, 'createToolSearchCatalogRef')
+  const applyToolSearchCatalog = await loadOpenClawInternal<(params: unknown) => { tools: Array<{ name: string }> }>(openclaw, 'applyToolSearchCatalog')
   const catalogRef = createToolSearchCatalogRef()
   const sessionKey = 'agent:main:subagent:agentchat-wake-transcript-test'
   // 2026.10.10 and later build the controls separately (and take `toolSearch: true`); earlier ones add them in `applyToolSearchCatalog`.
   if (versionAtLeast(openclaw.version, '2026.10.10')) {
     const config = { tools: { toolSearch: true } }
-    const createToolSearchTools = await dist.load<(params: unknown) => Array<{ name: string }>>('src/agents/tool-search.ts', 'createToolSearchTools')
+    const createToolSearchTools = await loadOpenClawInternal<(params: unknown) => Array<{ name: string }>>(openclaw, 'createToolSearchTools')
     const controls = createToolSearchTools({ config, runtimeConfig: config, catalogRef, runId: RUN_ID, sessionKey })
     return applyToolSearchCatalog({ tools: [...controls, ...tools], config, catalogRef, directToolNames: ['message'] }).tools
   }
@@ -260,8 +202,8 @@ async function withToolSearch(dist: Dist, openclaw: InstalledOpenClaw, tools: Ar
   // `src/agents/tool-search.ts`: `jsonResult(await runtime.call(id, input, { parentToolCallId, signal, onUpdate }))`)
   // around OpenClaw's own `ToolSearchRuntime`.
   const config = { tools: { toolSearch: { enabled: true, mode: 'tools' } } }
-  const ToolSearchRuntime = await dist.load<new (ctx: unknown, config: unknown) => { call(id: string, input: unknown, options: unknown): Promise<unknown> }>('src/agents/tool-search.ts', 'ToolSearchRuntime')
-  const resolveToolSearchConfig = await dist.load<(config: unknown) => unknown>('src/agents/tool-search.ts', 'resolveToolSearchConfig')
+  const ToolSearchRuntime = await loadOpenClawInternal<new (ctx: unknown, config: unknown) => { call(id: string, input: unknown, options: unknown): Promise<unknown> }>(openclaw, 'ToolSearchRuntime')
+  const resolveToolSearchConfig = await loadOpenClawInternal<(config: unknown) => unknown>(openclaw, 'resolveToolSearchConfig')
   const runtime = new ToolSearchRuntime({ config, catalogRef, runId: RUN_ID, sessionKey }, resolveToolSearchConfig(config))
   const parameters = { type: 'object', properties: { id: { type: 'string' }, args: { type: 'object' } }, required: ['id'] }
   const dispatcher = {
