@@ -161,11 +161,11 @@ export function cliHost(accountId: string, config: () => OpenClawConfig | undefi
       const result = await withSignupLock(integrationStateDir(accountId), fn)
       return result === LOCK_BUSY ? BUSY : result
     },
-    async gatewayToolsKey(): Promise<GatewayToolsKey> {
+    async gatewayToolsKey(expected?: string): Promise<GatewayToolsKey> {
       if (owner?.state !== 'ours') owner = await gatewayOwner(await import('openclaw/plugin-sdk/config-mutation'), (config() ?? {}) as OpenClawConfig)
       if (owner.state !== 'ours') return { answered: false, reason: owner.reason, retry: owner.retry }
       const answer = await askGatewayToolsKey()
-      if (!answer.answered) return answer
+      if (!answer.answered || (expected !== undefined && answer.key === expected)) return answer
       const configPending = await gatewayConfigPending()
       return configPending === undefined ? answer : { ...answer, configPending }
     },

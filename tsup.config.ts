@@ -27,7 +27,10 @@ export default defineConfig({
   },
   format: ['esm', 'cjs'],
   dts: true,
-  sourcemap: true,
+  // No source maps: OpenClaw 2026.12.1 copies a plugin's whole package on every plugin load, CLI
+  // commands included, and the maps (10 MB with the bundled zod) cost ~1 s per command on a small
+  // server. The bundles are not minified, so a stack trace still reads.
+  sourcemap: false,
   clean: true,
   target: 'es2022',
   platform: 'node',

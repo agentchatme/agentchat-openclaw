@@ -126,6 +126,12 @@ describe('the config write', () => {
     expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configPending: true })
     revision = { configRevisionHash: 'rev-2', appliedConfigHash: 'rev-2' }
     expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configPending: false })
+    // The tools already send the key the caller hopes for: nothing more to ask.
+    calls.length = 0
+    answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', configRevisionHash: 'rev-2', appliedConfigHash: 'rev-2' } : { key: DIGEST })
+    expect(await host().gatewayToolsKey(DIGEST)).toEqual({ answered: true, key: DIGEST })
+    expect(calls.map((call) => call.method)).toEqual(['config.get', 'agentchat.toolsKey'])
+    answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', ...revision } : { key: null })
     // 2026.6.10 answers neither field: no claim either way.
     revision = {}
     expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null })

@@ -155,8 +155,12 @@ export interface SignupHost {
   readonly config: ConfigStore
   /** Run `fn` holding the account's sign-up lock; BUSY when another command holds it. */
   lock<T>(fn: () => Promise<T>): Promise<T | typeof BUSY>
-  /** The running gateway's answer: the digest of the key its hosted tools have, or why there was none. */
-  gatewayToolsKey(): Promise<GatewayToolsKey>
+  /**
+   * The running gateway's answer: the digest of the key its hosted tools
+   * have, or why there was none. `expected`: the digest the caller hopes for;
+   * when the tools send it, whether a config is still pending is not asked.
+   */
+  gatewayToolsKey(expected?: string): Promise<GatewayToolsKey>
   /** The host OpenClaw's version, when it can be read (what the restart step may promise depends on it). */
   openclawVersion?(): Promise<string | undefined>
   /** `fetch` for every AgentChat call (tests); the global one otherwise. */
@@ -889,7 +893,7 @@ export const GATEWAY_RESTART_WAIT_MS = 60_000
  * second or two; one that still has not after this is deferring it for
  * running work — the turn that ran this command, when an agent ran it.
  */
-export const PENDING_APPLY_WAIT_MS = 5_000
+export const PENDING_APPLY_WAIT_MS = 3_000
 const PICKUP_POLL_MS = 1_000
 
 /** The one step left once the key is saved: re-enable, a failed placement, the tools entry, the restart, or nothing. */
@@ -906,7 +910,8 @@ async function nextAfterPlacement(
   if (steps.some((step) => step.status === 'failed')) return `fix what the ✗ line above says, then run \`${openclawCommand('doctor --fix')}\`; \`${DOCTOR_COMMAND()}\` says what is left.`
   if (tools === 'user_managed') return `mcp.servers.agentchat in openclaw.json is a hand-written entry (left as it is): make sure it sends this account's key, then run \`${DOCTOR_COMMAND()}\`.`
   if (tools === 'disabled') return `mcp.servers.agentchat is disabled in openclaw.json: ask your person to enable it, then run \`${DOCTOR_COMMAND()}\`.`
-  let gateway = await host.gatewayToolsKey()
+  const expected = keyDigest(apiKey)
+  let gateway = await host.gatewayToolsKey(expected)
   const sleep = host.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   const reloadMode = (cfg as { gateway?: { reload?: { mode?: unknown } } }).gateway?.reload?.mode
   // `off` never applies a config change until the gateway starts again.
@@ -929,7 +934,7 @@ async function nextAfterPlacement(
           : 0
     if (waited >= window) break
     await sleep(PICKUP_POLL_MS)
-    gateway = await host.gatewayToolsKey()
+    gateway = await host.gatewayToolsKey(expected)
   }
   if (gateway.answered && gateway.key === keyDigest(apiKey)) return NOTHING_LEFT
   // The gateway has the change and applies it once running work ends (in a turn, this turn): nothing to restart.
@@ -1048,7 +1053,7 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   // The restart question is ours only for the plugin's own tools entry.
   const toolsOurs = describeMcpEntry(cfg, apiBase, entryKeyAmong(cfg, apiBase, [apiKey, readApiKeyVariable()])) === 'ours'
   // The gateway is local: asked with --offline too (that skips AgentChat only).
-  const gateway: GatewayToolsKey | null = toolsOurs ? await host.gatewayToolsKey() : null
+  const gateway: GatewayToolsKey | null = toolsOurs ? await host.gatewayToolsKey(keyDigest(apiKey)) : null
   const toolsHaveKey = gateway !== null && gateway.answered && gateway.key === keyDigest(apiKey)
   // The tools have no key yet, and the gateway has a config it has not applied (a reload waiting for running work to end,
   // in a turn: that turn): applying it gives them the key. Tools on another key need a restart whatever is applied.
