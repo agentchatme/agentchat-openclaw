@@ -48,9 +48,17 @@ export const READ_SCOPE = 'operator.read' as const
  */
 export type GatewayRetry = 'restart' | 'brief' | 'never'
 
-/** The gateway's answer, or why there was none and whether asking again can help. */
+/**
+ * The gateway's answer, or why there was none and whether asking again can
+ * help. `configPending`: the gateway reports a config revision on disk that
+ * its runtime has not applied yet (its `config.get` answers
+ * `configRevisionHash` and `appliedConfigHash`, 2026.12.1
+ * `src/gateway/config-get-response.ts:31-36`; the applied one moves when a
+ * reload or restart is applied, `src/config/runtime-snapshot.ts:405-412`).
+ * Undefined when the gateway does not say (2026.6.10).
+ */
 export type GatewayToolsKey =
-  | { readonly answered: true; readonly key: string | null }
+  | { readonly answered: true; readonly key: string | null; readonly configPending?: boolean }
   | { readonly answered: false; readonly reason: string; readonly retry?: GatewayRetry }
 
 /** The first 16 hex of the key's sha256 (the key file's name uses the same). */

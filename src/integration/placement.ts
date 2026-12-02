@@ -616,6 +616,15 @@ export interface PlaceResult<TCfg extends object> {
  * the tools entry applied for the caller to persist. The manual is synced by
  * the caller (`placeManual` is async) and its outcome handed in.
  */
+/** What the key line adds while a running gateway may still lack the key: dropped once the gateway is known to have it. */
+export const RESTART_CLAUSE_PLACED = ` (a gateway started before this needs a restart to resolve \${${API_KEY_ENV}})`
+export const RESTART_CLAUSE_CHECKED = `; a gateway started before it was placed needs a restart to resolve \${${API_KEY_ENV}}`
+
+/** A key line without the restart clause (the gateway check says no restart is needed). */
+export function withoutRestartClause(detail: string): string {
+  return detail.replace(RESTART_CLAUSE_PLACED, '').replace(RESTART_CLAUSE_CHECKED, '')
+}
+
 export async function placeIntegration<TCfg extends object>(params: PlaceParams<TCfg>): Promise<PlaceResult<TCfg>> {
   const steps: PlacementStep[] = []
 
@@ -625,7 +634,7 @@ export async function placeIntegration<TCfg extends object>(params: PlaceParams<
       steps.push({
         name: 'key',
         status: key.changed ? 'changed' : 'ok',
-        detail: `${API_KEY_ENV} in ${key.path}${key.changed ? ` (a gateway started before this needs a restart to resolve \${${API_KEY_ENV}})` : ''}`,
+        detail: `${API_KEY_ENV} in ${key.path}${key.changed ? RESTART_CLAUSE_PLACED : ''}`,
       })
     } catch (err) {
       steps.push({ name: 'key', status: 'failed', detail: `could not write ${API_KEY_ENV} to the OpenClaw .env: ${describe(err)}` })
@@ -913,7 +922,7 @@ function checkKey(params: {
       ok: true,
       detail:
         `${keySource?.ok && keySource.source === 'file' && keySource.file ? `the key is in ${keySource.file} (owner-only); ` : ''}` +
-        `${API_KEY_ENV} in ${dotenv} for the hosted tools; a gateway started before it was placed needs a restart to resolve \${${API_KEY_ENV}}`,
+        `${API_KEY_ENV} in ${dotenv} for the hosted tools${RESTART_CLAUSE_CHECKED}`,
     })
   }
   if (keySource?.ok) {

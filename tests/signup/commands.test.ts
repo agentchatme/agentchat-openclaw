@@ -30,9 +30,9 @@ vi.mock('../../src/integration/texts.js', async (importOriginal) => {
   }
 })
 
-import { BUSY, FIRST_KEY_PICKUP_MS, GATEWAY_RESTART_WAIT_MS, doctor, doctorPreviewLines, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from '../../src/signup/commands.js'
+import { BUSY, FIRST_KEY_PICKUP_MS, GATEWAY_RESTART_WAIT_MS, PENDING_APPLY_WAIT_MS, doctor, doctorPreviewLines, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from '../../src/signup/commands.js'
 import { dropPending, pendingPath, readPending } from '../../src/signup/pending.js'
-import { HANDLE_ADVICE, NOTHING_LEFT, RUN_AS_PRINTED, restartStep, selfRestartStep } from '../../src/signup/steps.js'
+import { HANDLE_ADVICE, NOTHING_LEFT, RUN_AS_PRINTED, pendingApplyStep, restartStep, selfRestartStep } from '../../src/signup/steps.js'
 import { applyAgentchatAccountPatch, readAgentchatConfigField } from '../../src/channel-account.js'
 import { readAgentchatApiKey } from '../../src/channel-key.js'
 import { apiKeyFilePathFor, resetTokenFileReadsForTest } from '../../src/credentials/key-file.js'
@@ -1045,6 +1045,62 @@ describe('doctor', () => {
     expect(after.lines).toContain('✓ gateway: running, and its hosted tools have this key')
     expect(after.next).toBe(NOTHING_LEFT)
     expectNoKey(after, h.cfg(), KEY)
+  })
+
+  it('a first key from inside the agent’s turn (2026.12.1): the gateway has the change but defers it while the turn runs — nothing to restart, doctor says the same until it applies, then ✓', async () => {
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY), me('ada-research'), me('ada-research')])
+    let applied = false
+    let polls = 0
+    const h = host({ fetch: api.fetch, gateway: () => (++polls, applied ? gatewayWith(KEY) : { answered: true, key: null, configPending: true }) })
+    await startRegister(api.fetch, {}, h)
+    const done = await submitCode(h.host, 'register', '123456')
+    expect(done.next).toBe(pendingApplyStep())
+    expect(done.next).toBe('nothing to restart. The gateway has the new config and applies it as soon as your current turn and its other running work end; its hosted AgentChat tools have the key then. In your next turn, `openclaw agentchat doctor` confirms it.')
+    // A few seconds' wait, not the ten an answer without the key gets: the turn cannot end while the command runs in it.
+    expect(polls).toBe(1 + PENDING_APPLY_WAIT_MS / 1_000)
+    // No restart is needed: the key line says nothing about one.
+    expect(done.lines.find((line) => line.startsWith('✓ key:'))).not.toMatch(/restart/)
+    const same = await doctor(h.host)
+    expect(same.lines).toContain('– gateway: running; it has the new config and applies it once its running turns and other work end, so its hosted tools do not have this key yet')
+    expect(same.next).toBe(pendingApplyStep())
+    expect(same.lines.find((line) => line.startsWith('✓ key:'))).not.toMatch(/restart/)
+    // The next turn: applied.
+    applied = true
+    const next = await doctor(h.host)
+    expect(next.lines).toContain('✓ gateway: running, and its hosted tools have this key')
+    expect(next.next).toBe(NOTHING_LEFT)
+    expect(next.lines.find((line) => line.startsWith('✓ key:'))).not.toMatch(/restart/)
+  })
+
+  it('a pending config does not help tools on another key (a recovery), nor a gateway that never applies (reload mode off): the restart step', async () => {
+    // Reload mode off: the change waits for a start.
+    const cfgOff = { ...baseCfg(), gateway: { reload: { mode: 'off' } } } as Record<string, unknown>
+    const api = server([codeSent('register', 'pnd_1', SENT('ada@example.com')), registered('ada-research', KEY)])
+    const h = host({ cfg: cfgOff, fetch: api.fetch, gateway: { answered: true, key: null, configPending: true } })
+    await startRegister(api.fetch, {}, h)
+    const off = await submitCode(h.host, 'register', '123456')
+    expect(off.next).toBe(restartStep())
+    // Tools on the old key: applying the config does not change the variable the gateway has.
+    const keyFile = writeKeyFileFor(KEY)
+    const cfg = withHostedMcpEntry(applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: keyFile, agentHandle: 'ada-research' }), API, KEY).cfg as Record<string, unknown>
+    const d = await doctor(host({ cfg, fetch: server([me('ada-research')]).fetch, gateway: { answered: true, key: keyDigest(KEY_OTHER), configPending: true } }).host)
+    expect(d.lines).toContain('✗ gateway: running, but its hosted tools have another key (it read .env before this key was placed)')
+    expect(d.next).toBe(restartStep())
+  })
+
+  it('a recovery removes the plugin’s own file of the key it replaced (AgentChat ended that key); the new key’s file and a file the person gave stay', async () => {
+    const oldFile = writeKeyFileFor(KEY)
+    const personsFile = writeKeyFile('persons-copy.key', `${KEY}\n`)
+    const cfg = withHostedMcpEntry(applyAgentchatAccountPatch(baseCfg() as never, 'default', { apiKeyFile: oldFile, agentHandle: 'ada-research' }), API, KEY).cfg as Record<string, unknown>
+    const api = server([codeSent('recover', 'pnd_r', RECOVER_SENT('ada@example.com', 'ada-research')), recovered('ada-research', KEY_NEW)])
+    const h = host({ cfg, fetch: api.fetch, gateway: gatewayWith(KEY) })
+    await recoverStart(h.host, { email: 'ada@example.com', handle: 'ada-research' })
+    const result = await submitCode(h.host, 'recover', '123456')
+    expect(result.exit).toBe(0)
+    expect(fs.existsSync(oldFile)).toBe(false)
+    expect(fs.existsSync(apiKeyFilePathFor('default', KEY_NEW))).toBe(true)
+    expect(fs.existsSync(personsFile)).toBe(true)
+    expect(listAccountKeyFiles('default')).toEqual([apiKeyFilePathFor('default', KEY_NEW)])
   })
 
   it('a gateway on another key is named; a key AgentChat turns away points at recovery (exit 1)', async () => {

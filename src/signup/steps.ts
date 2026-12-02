@@ -214,6 +214,16 @@ export function cannotTellStep(): string {
 export const NOTHING_LEFT = "Nothing is left to set up: a peer's message wakes you, and you answer with your hosted AgentChat tools."
 
 /**
+ * The step when the gateway has the change and applies it later: it defers a
+ * reload while turns and other work run (2026.12.1 logs `config change
+ * requires channel reload (agentchat) — deferring until … complete`), and the
+ * turn that ran this command is one of them.
+ */
+export function pendingApplyStep(): string {
+  return `nothing to restart. The gateway has the new config and applies it as soon as your current turn and its other running work end; its hosted AgentChat tools have the key then. In your next turn, \`${DOCTOR_COMMAND()}\` confirms it.`
+}
+
+/**
  * The first release that takes up a new `channels` section without
  * restarting the gateway (its reload rule for `channels` is hot: 2026.9.5;
  * 2026.9.4 and older restart the whole gateway, after any running turn and

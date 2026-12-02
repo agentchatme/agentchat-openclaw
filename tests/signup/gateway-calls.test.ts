@@ -113,10 +113,23 @@ describe('the config write', () => {
     expect(writes).toEqual(['{"marker":1}'])
     expect(calls.map((call) => call.method)).toEqual(['config.get'])
     expect(calls.every((call) => JSON.stringify(call.extra?.scopes) === '["operator.read"]')).toBe(true)
-    // Asked about its tools afterwards: the same gateway, read scope.
+    // Asked about its tools afterwards: the same gateway, read scope; then whether it still has a config to apply.
     await host.gatewayToolsKey()
-    expect(calls.map((call) => call.method)).toEqual(['config.get', 'agentchat.toolsKey'])
+    expect(calls.map((call) => call.method)).toEqual(['config.get', 'agentchat.toolsKey', 'config.get'])
     expect(calls.some((call) => call.method === 'config.patch')).toBe(false)
+  })
+
+  it('says whether the gateway still has a config to apply (2026.12.1 config.get: the revision read vs the one applied); nothing when it does not say', async () => {
+    const host = () => cliHost('default', () => ({}))
+    let revision: Record<string, unknown> = { configRevisionHash: 'rev-2', appliedConfigHash: 'rev-1' }
+    answer = (method) => (method === 'config.get' ? { path: configPath, hash: 'h-local', ...revision } : { key: null })
+    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configPending: true })
+    revision = { configRevisionHash: 'rev-2', appliedConfigHash: 'rev-2' }
+    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null, configPending: false })
+    // 2026.6.10 answers neither field: no claim either way.
+    revision = {}
+    expect(await host().gatewayToolsKey()).toEqual({ answered: true, key: null })
+    expect(calls.every((call) => JSON.stringify(call.extra?.scopes) === '["operator.read"]')).toBe(true)
   })
 
   it('no gateway: the file is written, and whether one runs cannot be told', async () => {
