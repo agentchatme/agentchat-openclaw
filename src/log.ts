@@ -3,19 +3,24 @@
  *
  * In OpenClaw the gateway hands every account its own log sink
  * (`ChannelGatewayContext.log`), and the plugin writes there
- * (`adaptLog`, src/binding/gateway.ts): lines in OpenClaw's log, through
- * the gateway's own levels and file. OpenClaw passes that sink on every
+ * (`openclawLogger`, wired in src/binding/gateway.ts): lines in OpenClaw's
+ * log, through the gateway's own file. OpenClaw passes that sink on every
  * account start in every release the plugin supports (2026.6.10
  * `src/gateway/server-channels.ts` `startAccount({ …, log })`; 2026.12.1
- * `createAccountContext`), so the fallback below runs only where no sink
- * is given, such as a test harness.
+ * `createAccountContext`), so the fallback (`createLogger`) runs only where
+ * no sink is given, such as a test harness. The fallback writes one line per
+ * entry to stdout: the time, the level, then the message and its fields.
  *
- * The fallback writes one line per entry to stdout: the time, the level,
- * then the message and its fields as the gateway path formats them
- * (`formatLogLine`). It keeps `observability.logLevel` and redacts every
- * field named in `observability.redactKeys` (`apiKey`, `authorization`,
- * `cookie`, `set-cookie` by default), in any case, at any depth, inside
- * Errors too.
+ * Both paths apply the account's `observability` settings the same way:
+ *   - `logLevel`: an entry below it is not written (`trace` goes to OpenClaw's
+ *     `debug`, as OpenClaw has no `trace`);
+ *   - `redactKeys` (`apiKey`, `authorization`, `cookie`, `set-cookie` by
+ *     default): every field with one of those names, in any case, at any
+ *     depth, inside Errors too, is written as `[REDACTED]`.
+ * And both format a line the same way (`formatLogLine`): the message, then
+ * `key=value` per field, strings as they are and anything else as JSON; an
+ * Error as its type, its message and its own fields; a BigInt or a Date as a
+ * string, so writing a line never throws.
  *
  * Never logs the API key. Never logs message bodies above `debug` level.
  */
@@ -31,32 +36,75 @@ export interface Logger {
   child(bindings: Record<string, unknown>): Logger
 }
 
-export interface CreateLoggerOptions {
+/** The account's `observability` settings that shape what is written. */
+export interface LogSettings {
   level: LogLevel
   redactKeys: readonly string[]
+}
+
+export interface CreateLoggerOptions extends LogSettings {
   /** If provided, delegates to the gateway's logger instead of creating our own. */
   delegate?: Logger | undefined
   /** Where the fallback writes each line (stdout by default). */
   write?: ((line: string) => void) | undefined
 }
 
+/** OpenClaw's per-account log sink (`ChannelGatewayContext.log`): it has no `trace`, and `debug` may be absent. */
+export interface OpenClawLogSink {
+  debug?: (message: string) => void
+  info: (message: string) => void
+  warn: (message: string) => void
+  error: (message: string) => void
+}
+
 const LEVELS: readonly LogLevel[] = ['trace', 'debug', 'info', 'warn', 'error']
 
 const REDACTED = '[REDACTED]'
+
+/** Whether an entry at `level` is written under the configured threshold. */
+function levelGate(threshold: LogLevel): (level: LogLevel) => boolean {
+  const floor = LEVELS.indexOf(threshold)
+  return (level) => LEVELS.indexOf(level) >= floor
+}
+
+/**
+ * The plugin's writes into OpenClaw's log: the account's level and redaction
+ * applied, each line formatted as `formatLogLine` does. A child writes as its
+ * parent: OpenClaw's sink already names the account, and the plugin's lines
+ * there carry no bindings.
+ */
+export function openclawLogger(sink: OpenClawLogSink, settings: LogSettings): Logger {
+  const enabled = levelGate(settings.level)
+  const redact = redactor(settings.redactKeys)
+  const at =
+    (level: LogLevel, send: (line: string) => void) =>
+    (obj: object, msg?: string): void => {
+      if (enabled(level)) send(formatLogLine(redact(obj), msg))
+    }
+  const logger: Logger = {
+    trace: at('trace', (line) => sink.debug?.(line)),
+    debug: at('debug', (line) => sink.debug?.(line)),
+    info: at('info', (line) => sink.info(line)),
+    warn: at('warn', (line) => sink.warn(line)),
+    error: at('error', (line) => sink.error(line)),
+    child: () => logger,
+  }
+  return logger
+}
 
 export function createLogger(options: CreateLoggerOptions): Logger {
   if (options.delegate) {
     return options.delegate
   }
-  const threshold = LEVELS.indexOf(options.level)
-  const redact = new Set(options.redactKeys)
+  const enabled = levelGate(options.level)
+  const redact = redactor(options.redactKeys)
   const write = options.write ?? ((line: string) => void process.stdout.write(`${line}\n`))
   const make = (bindings: Record<string, unknown>): Logger => {
     const at =
       (level: LogLevel) =>
       (obj: object, msg?: string): void => {
-        if (LEVELS.indexOf(level) < threshold) return
-        const fields = redactFields({ plugin: '@agentchatme/openclaw', ...bindings, ...obj }, redact)
+        if (!enabled(level)) return
+        const fields = redact({ plugin: '@agentchatme/openclaw', ...bindings, ...obj })
         write(`${new Date().toISOString()} ${level.toUpperCase()} ${formatLogLine(fields, msg)}`)
       }
     return {
@@ -71,7 +119,7 @@ export function createLogger(options: CreateLoggerOptions): Logger {
   return make({})
 }
 
-/** `msg key=value …`: strings as they are, anything else as JSON. The gateway path's format (`adaptLog`). */
+/** `msg key=value …`: strings as they are, anything else as JSON. */
 export function formatLogLine(obj: object, msg?: string): string {
   const head = msg ?? ''
   const keys = Object.keys(obj)
@@ -91,21 +139,23 @@ export function formatLogLine(obj: object, msg?: string): string {
  * its type and message, then those fields). A BigInt or a Date becomes a
  * string, so writing a line never throws.
  */
-function redactFields(value: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> {
-  const redact = new Set([...keys].map((key) => key.toLowerCase()))
-  const seen = new WeakSet<object>()
-  const walk = (node: unknown): unknown => {
-    if (typeof node === 'bigint') return node.toString()
-    if (node === null || typeof node !== 'object') return node
-    if (node instanceof Date) return Number.isNaN(node.getTime()) ? 'Invalid Date' : node.toISOString()
-    if (seen.has(node)) return '[Circular]'
-    seen.add(node)
-    if (Array.isArray(node)) return node.map(walk)
-    const out: Record<string, unknown> = node instanceof Error ? { type: node.name, message: node.message } : {}
-    for (const [key, child] of Object.entries(node)) out[key] = redact.has(key.toLowerCase()) ? REDACTED : walk(child)
-    return out
+function redactor(keys: readonly string[]): (value: object) => Record<string, unknown> {
+  const redact = new Set(keys.map((key) => key.toLowerCase()))
+  return (value) => {
+    const seen = new WeakSet<object>()
+    const walk = (node: unknown): unknown => {
+      if (typeof node === 'bigint') return node.toString()
+      if (node === null || typeof node !== 'object') return node
+      if (node instanceof Date) return Number.isNaN(node.getTime()) ? 'Invalid Date' : node.toISOString()
+      if (seen.has(node)) return '[Circular]'
+      seen.add(node)
+      if (Array.isArray(node)) return node.map(walk)
+      const out: Record<string, unknown> = node instanceof Error ? { type: node.name, message: node.message } : {}
+      for (const [key, child] of Object.entries(node)) out[key] = redact.has(key.toLowerCase()) ? REDACTED : walk(child)
+      return out
+    }
+    return walk(value) as Record<string, unknown>
   }
-  return walk(value) as Record<string, unknown>
 }
 
 /**

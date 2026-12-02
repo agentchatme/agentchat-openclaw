@@ -29,7 +29,7 @@ import type { Texts } from 'agentchatme'
 import type { ChannelGatewayAdapter, ChannelGatewayContext } from './openclaw-types.js'
 
 import type { AgentchatResolvedAccount } from '../channel.js'
-import { createLogger, formatLogLine, type Logger } from '../log.js'
+import { createLogger, openclawLogger, type Logger, type LogSettings } from '../log.js'
 import {
   LEGACY_REPLY_GATE_FAIL_OPEN_ENV,
   LEGACY_WAKE_MODE_ENV,
@@ -77,17 +77,9 @@ import { resolveOpenClawDefaultAgentId } from '../openclaw-layout.js'
 import { getClient } from './sdk-client.js'
 import type { integration } from 'agentchatme'
 
-function adaptLog(log: ChannelGatewayContext['log']): Logger | undefined {
-  if (!log) return undefined
-  const adapted: Logger = {
-    trace: (obj, msg) => log.debug?.(formatLogLine(obj, msg)),
-    debug: (obj, msg) => log.debug?.(formatLogLine(obj, msg)),
-    info: (obj, msg) => log.info(formatLogLine(obj, msg)),
-    warn: (obj, msg) => log.warn(formatLogLine(obj, msg)),
-    error: (obj, msg) => log.error(formatLogLine(obj, msg)),
-    child: () => adapted,
-  }
-  return adapted
+/** OpenClaw's log sink for the account, with the account's `observability.logLevel` and `redactKeys` applied. */
+function adaptLog(log: ChannelGatewayContext['log'], settings: LogSettings): Logger | undefined {
+  return log ? openclawLogger(log, settings) : undefined
 }
 
 /**
@@ -307,9 +299,8 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
       return
     }
     const config = account.config
-    const logger =
-      adaptLog(ctx.log) ??
-      createLogger({ level: config.observability.logLevel, redactKeys: config.observability.redactKeys })
+    const logSettings: LogSettings = { level: config.observability.logLevel, redactKeys: config.observability.redactKeys }
+    const logger = adaptLog(ctx.log, logSettings) ?? createLogger(logSettings)
 
     ctx.setStatus(withLifecycle({ ...ctx.getStatus(), running: true, connected: false }, 'starting'))
 

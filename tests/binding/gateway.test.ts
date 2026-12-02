@@ -58,7 +58,7 @@ import { IDENTITY_LINE } from '../helpers/texts.js'
 
 const KEY = ['ac', 'g'.repeat(24)].join('_')
 
-function config() {
+function config(observability: { logLevel: 'trace' | 'debug' | 'info' | 'warn' | 'error'; redactKeys: string[] } = { logLevel: 'info', redactKeys: [] }) {
   return {
     apiKey: KEY,
     apiBase: 'https://api.agentchat.me',
@@ -66,11 +66,11 @@ function config() {
     reconnect: { initialBackoffMs: 1000, maxBackoffMs: 30000, jitterRatio: 0.2 },
     ping: { intervalMs: 45000, timeoutMs: 30000 },
     outbound: { maxInFlight: 256, sendTimeoutMs: 15000 },
-    observability: { logLevel: 'info' as const, redactKeys: [] },
+    observability,
   }
 }
 
-function ctxFor(cfg: object, accountId = 'default') {
+function ctxFor(cfg: object, accountId = 'default', observability?: Parameters<typeof config>[0]) {
   const aborted = new AbortController()
   aborted.abort()
   let status: Record<string, unknown> = { accountId }
@@ -79,7 +79,7 @@ function ctxFor(cfg: object, accountId = 'default') {
     ctx: {
       cfg,
       accountId,
-      account: { accountId, enabled: true, configured: true, parseError: null, config: config() },
+      account: { accountId, enabled: true, configured: true, parseError: null, config: config(observability) },
       runtime: {},
       abortSignal: aborted.signal,
       log,
@@ -270,6 +270,27 @@ describe('gateway.startAccount', () => {
     expect(statusStateFor('idle')).toBe('configured')
     expect(statusStateFor('connecting')).toBe('unstable')
     expect(statusStateFor('backoff')).toBe('unstable')
+  })
+})
+
+describe("gateway.startAccount — the account's observability settings apply to OpenClaw's log", () => {
+  const cfg = { channels: { agentchat: { apiKey: KEY, agentHandle: 'alice' } } }
+  const servedLine = (log: ReturnType<typeof ctxFor>['log']) => log.info.mock.calls.map((call) => String(call[0])).find((line) => line.startsWith('served texts in hand'))
+
+  it('logLevel: an entry below it never reaches OpenClaw (the default, info, lets info through)', async () => {
+    const shown = ctxFor(cfg)
+    await agentchatGatewayAdapter.startAccount!(shown.ctx as never)
+    expect(servedLine(shown.log)).toMatch(/^served texts in hand version=/)
+
+    const quiet = ctxFor(cfg, 'default', { logLevel: 'warn', redactKeys: [] })
+    await agentchatGatewayAdapter.startAccount!(quiet.ctx as never)
+    expect(servedLine(quiet.log)).toBeUndefined()
+  })
+
+  it('redactKeys: a field with one of those names is written as [REDACTED] in OpenClaw\'s log', async () => {
+    const { ctx, log } = ctxFor(cfg, 'default', { logLevel: 'info', redactKeys: ['Source'] })
+    await agentchatGatewayAdapter.startAccount!(ctx as never)
+    expect(servedLine(log)).toMatch(/ source=\[REDACTED\]$/)
   })
 })
 

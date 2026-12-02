@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest'
 
-import { createLogger, formatLogLine, maskSecret, type Logger } from '../src/log.js'
+import { createLogger, formatLogLine, maskSecret, openclawLogger, type Logger, type LogLevel } from '../src/log.js'
 
 const REDACT = ['apiKey', 'authorization', 'cookie', 'set-cookie']
 
@@ -89,7 +89,76 @@ describe('createLogger', () => {
   })
 })
 
-describe('formatLogLine (the gateway path)', () => {
+describe("openclawLogger (OpenClaw's log sink for the account)", () => {
+  function sink(level: LogLevel, redactKeys: readonly string[] = REDACT) {
+    const calls: Array<[string, string]> = []
+    const record = (name: string) => (line: string) => void calls.push([name, line])
+    const log = openclawLogger({ debug: record('debug'), info: record('info'), warn: record('warn'), error: record('error') }, { level, redactKeys })
+    return { log, calls }
+  }
+
+  it('writes each entry to the sink method of its level, as formatLogLine formats it; trace goes to debug', () => {
+    const { log, calls } = sink('trace')
+    log.trace({ a: 1 }, 't')
+    log.debug({}, 'd')
+    log.info({ conversationId: 'conv_a' }, 'i')
+    log.warn({ nested: { ok: true } }, 'w')
+    log.error({}, 'e')
+    expect(calls).toEqual([
+      ['debug', 't a=1'],
+      ['debug', 'd'],
+      ['info', 'i conversationId=conv_a'],
+      ['warn', 'w nested={"ok":true}'],
+      ['error', 'e'],
+    ])
+  })
+
+  it('keeps the configured level: below it, nothing reaches OpenClaw', () => {
+    const atInfo = sink('info')
+    atInfo.log.trace({}, 't')
+    atInfo.log.debug({}, 'a message body')
+    atInfo.log.info({}, 'i')
+    expect(atInfo.calls).toEqual([['info', 'i']])
+    const atError = sink('error')
+    atError.log.warn({}, 'w')
+    atError.log.error({}, 'e')
+    expect(atError.calls).toEqual([['error', 'e']])
+  })
+
+  it('redacts like the fallback: any case, any depth, inside Errors; a BigInt or a Date never throws', () => {
+    const { log, calls } = sink('info')
+    const err = Object.assign(new Error('refused'), { headers: { Authorization: 'Bearer ac_live_secret' } })
+    log.error({ apiKey: 'ac_live_secret', config: { APIKEY: 'ac_live_secret' }, list: [{ cookie: 'a=b' }], err, big: 1n, at: new Date(0) }, 'failed')
+    const [, line] = calls[0]!
+    expect(line).not.toContain('ac_live_secret')
+    expect(line).not.toContain('a=b')
+    expect(line).toBe(
+      'failed apiKey=[REDACTED] config={"APIKEY":"[REDACTED]"} list=[{"cookie":"[REDACTED]"}] err={"type":"Error","message":"refused","headers":{"Authorization":"[REDACTED]"}} big=1 at=1970-01-01T00:00:00.000Z',
+    )
+  })
+
+  it('no redactKeys: nothing is replaced', () => {
+    const { log, calls } = sink('info', [])
+    log.info({ apiKey: 'visible' }, 'i')
+    expect(calls).toEqual([['info', 'i apiKey=visible']])
+  })
+
+  it('a child writes as its parent, with no bindings (OpenClaw\'s sink names the account)', () => {
+    const { log, calls } = sink('info')
+    log.child({ component: 'integration', apiKey: 'ac_live_secret' }).info({ n: 1 }, 'from the child')
+    expect(calls).toEqual([['info', 'from the child n=1']])
+  })
+
+  it('a sink without debug: trace and debug entries are dropped, nothing throws', () => {
+    const lines: string[] = []
+    const log = openclawLogger({ info: (line) => lines.push(line), warn: () => {}, error: () => {} }, { level: 'trace', redactKeys: [] })
+    expect(() => log.debug({}, 'd')).not.toThrow()
+    log.info({}, 'i')
+    expect(lines).toEqual(['i'])
+  })
+})
+
+describe('formatLogLine', () => {
   it('the message, then key=value: strings as they are, anything else as JSON', () => {
     expect(formatLogLine({ a: 'x', b: 1, c: { d: true } }, 'msg')).toBe('msg a=x b=1 c={"d":true}')
     expect(formatLogLine({}, 'only')).toBe('only')

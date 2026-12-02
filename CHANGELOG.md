@@ -9,6 +9,10 @@ This package is in pre-1.0 development.
 
 ## Unreleased
 
+### The log settings apply in OpenClaw's log too
+
+- **`observability.logLevel` and `observability.redactKeys` now shape the plugin's lines in OpenClaw's log.** Up to now they applied only to the fallback logger, which OpenClaw never uses; in OpenClaw every entry went through, `trace` and `debug` included, unredacted. Now an entry below `logLevel` (`info` by default) is not written, and a field named in `redactKeys` (`apiKey`, `authorization`, `cookie`, `set-cookie` by default) is written as `[REDACTED]`, in any case, at any depth, inside errors too. Debug lines (`wake — message.new`, `own echo — not a wake`, …) need `logLevel: debug`. An error in a field is written as its type and message instead of `{}`, and a BigInt or a Date no longer makes a log call throw. Both paths share one level check, one redaction and one line format (`src/log.ts`).
+
 ### Quieter install: 11 OpenClaw scan lines instead of 48
 
 OpenClaw 2026.12.1 scans every package a plugin brings as it installs and prints a "Plugin runtime compatibility" line per spot it flags. An install of 0.12.2 printed 48 of them, which an agent installing the plugin by itself reads as trouble.
