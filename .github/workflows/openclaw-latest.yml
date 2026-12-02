@@ -262,7 +262,8 @@ jobs:
             const { createRequire } = require("node:module");
             const { realpathSync } = require("node:fs");
             const version = (from) => { try { return createRequire(from)("zod/package.json").version } catch { return "-" } };
-            const declared = require("./package.json").dependencies?.zod ?? "-";
+            const pkg = require("./package.json");
+            const declared = pkg.dependencies?.zod ?? pkg.devDependencies?.zod ?? "-";
             console.log(version(realpathSync("node_modules/openclaw") + "/"), version(process.cwd() + "/"), declared);
           ')"
           read -r OPENCLAW_ZOD PLUGIN_ZOD DECLARED <<< "${VERSIONS}"
@@ -278,7 +279,8 @@ jobs:
               echo "::error::OpenClaw moved to zod ${OPENCLAW_ZOD}, outside the plugin's zod ${DECLARED}; the config-schema hand-off needs a decision"
               exit 1
             fi
-            pnpm add --ignore-scripts "zod@${OPENCLAW_ZOD}"
+            # A dev dependency, as the plugin declares it: the build inlines it either way.
+            pnpm add --ignore-scripts --save-dev "zod@${OPENCLAW_ZOD}"
           fi
 
       - name: Type-check
