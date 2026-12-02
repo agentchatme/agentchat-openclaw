@@ -91,6 +91,8 @@ export function mcpServerError(line: OpenClawLine, id: string, tool: string, tex
  * The MCP call threw (transport, timeout, auth): the tool adapter returns
  * `jsonResult({ status: 'error', tool, error })` instead of throwing
  * (`src/agents/agent-tool-definition-adapter.ts` `buildToolExecutionErrorResult`).
+ * The text is that JSON indented, as up to 2026.11.9; from 2026.11.10 it is
+ * compact (openclaw/openclaw#196756). The count reads only the details.
  */
 export function mcpThrew(line: OpenClawLine, id: string, tool: string, error = 'MCP error -32001: Request timed out'): Row {
   const details = { status: 'error', tool: hosted(tool), error }

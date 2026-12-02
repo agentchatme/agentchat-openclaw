@@ -22,12 +22,30 @@ const openclaw = installedOpenClaw()
 const marksFailures = versionAtLeast(openclaw.version, '2026.9.3')
 const line: OpenClawLine = marksFailures ? '2026.11.3' : '2026.6.10'
 
+/**
+ * A text block that holds JSON, as its value: OpenClaw writes the JSON of a
+ * tool result indented up to 2026.11.9 and compact from 2026.11.10
+ * (openclaw/openclaw#196756, `src/agents/tools/tool-results.ts` `jsonResult`).
+ * The count never reads a result's text; the fixtures keep the indented form.
+ */
+const content = (blocks: unknown) =>
+  Array.isArray(blocks)
+    ? blocks.map((block: { type?: unknown; text?: unknown }) => {
+        if (block?.type !== 'text' || typeof block.text !== 'string') return block
+        try {
+          return { ...block, text: { json: JSON.parse(block.text) as unknown } }
+        } catch {
+          return block
+        }
+      })
+    : blocks
+
 /** The fields the count reads (a release may add others, such as `__openclaw` tags). */
 const shape = (row: Record<string, unknown> | undefined) => ({
   role: row?.role,
   toolCallId: row?.toolCallId,
   toolName: row?.toolName,
-  content: row?.content,
+  content: content(row?.content),
   details: row?.details,
   isError: row?.isError,
 })
@@ -36,6 +54,13 @@ function secondSilentLook(calls: ReturnType<typeof countAgentChatCalls>): string
   const gateCard = card('conv_a', 'msg_1')
   return integration.turnOutcome({ turn: { status: 'completed', agentchatCalls: calls }, turnStartedAt: 0, gateCard, freshTray: tray([gateCard]), silentBefore: 1 }).action
 }
+
+/**
+ * The first lookup reads the whole installed dist (some 11,000 files from
+ * 2026.11) to find OpenClaw's code by its source labels; under a parallel
+ * suite that alone can pass vitest's 5 s default.
+ */
+const LOOKUP_TIMEOUT_MS = 60_000
 
 // Whatever the session code reads by default stays in a scratch home.
 let home: string
@@ -49,7 +74,7 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true })
 })
 
-describe(`OpenClaw ${openclaw.version} (installed) — hosted-call rows`, () => {
+describe(`OpenClaw ${openclaw.version} (installed) — hosted-call rows`, { timeout: LOOKUP_TIMEOUT_MS }, () => {
   it('a failed call: the server failed it, or it threw — stored as the fixtures say, counted as failed, not dismissed', async () => {
     const messages = await runHostedCalls(openclaw, [
       { tool: 'agentchat_inbox', outcome: 'ok' },
@@ -81,7 +106,7 @@ describe(`OpenClaw ${openclaw.version} (installed) — hosted-call rows`, () => 
   })
 })
 
-describe(`OpenClaw ${openclaw.version} (installed) — Tool Search results over 8 KiB, stored through the persistence guard`, () => {
+describe(`OpenClaw ${openclaw.version} (installed) — Tool Search results over 8 KiB, stored through the persistence guard`, { timeout: LOOKUP_TIMEOUT_MS }, () => {
   const stored = (row: Record<string, unknown> | undefined) => ({ toolName: row?.toolName, details: row?.details, isError: row?.isError })
 
   it(`a success: ${marksFailures ? 'ok — the dispatcher row says failure at its top level' : 'unknown — a failure would have been nested and lost'}`, async () => {

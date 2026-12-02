@@ -9,6 +9,16 @@ This package is in pre-1.0 development.
 
 ## Unreleased
 
+### The run against the newest OpenClaw: green again, and it alerts
+
+Nothing user-visible: CI and tests only, plus one README correction.
+
+- **Why it was red from OpenClaw 2026.11.10 on.** The tests of how OpenClaw stores hosted AgentChat calls run OpenClaw's own code, found in its built chunks by their source labels. OpenClaw 2026.11.10 minifies its build and writes those labels as `//!src/…` where they were `//#region src/…` (openclaw/openclaw#197801: `tsdown.config.ts`, `scripts/lib/compact-module-labels.mts`), and moved `src/agents/tool-search-catalog.ts` into another chunk. The harness found nothing and stopped before any row was checked. The plugin itself was not at fault.
+- **One place finds that code** (`tests/helpers/openclaw-internals.mjs`): the public plugin SDK first (`openclaw/plugin-sdk/agent-sessions`, `openclaw/plugin-sdk/runtime-config-snapshot`) where the release exports a name there, else the chunk labelled with the file that defines it, in every label form OpenClaw has used. When a release moves something, `tests/integration/openclaw-internals.test.ts` names each missing piece, where it was, and that the stored-row checks are unverified until it is found again.
+- **OpenClaw 2026.11.10 writes a tool result's JSON compact** (openclaw/openclaw#196756). The plugin never reads that text; the row test now compares it by value.
+- **`openclaw-latest.yml`**: the plugin's suite, the stored-row tests, the type-check and the build each run once the install worked, whatever the others did. A red scheduled run opens one issue, or comments on the open one, and the next green scheduled run closes it (`.github/scripts/nightly-issue.sh`, with the workflow's token).
+- **README**: a non-interactive install needs `--accept-capabilities` only when no gateway is running (OpenClaw 2026.9.6 and newer hand the install to a running gateway, which accepts the declared capabilities); 2026.8.1 to 2026.9.5 need it either way.
+
 ### Manual 2.4.4
 
 - The bundled manual is 2.4.4 (the first-install floor): `skills/agentchat/SKILL.md` is `https://agentchat.me/skill.md` 2.4.4 verbatim (sha256 `7826ac17…`, the hash AgentChat announces). A running gateway already keeps the served manual current in OpenClaw's managed skills directory; the bundled copy is what a first install places before the first sync, and the fallback. What changed in 2.4.4's install section:
