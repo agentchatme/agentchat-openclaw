@@ -130,8 +130,24 @@ jobs:
             add latest "${latest}"
             if [[ "${EVENT_NAME}" == schedule ]]; then
               beta="$(resolve beta)"
-              # Pinned: a range check, not a new dependency of the plugin.
-              if [[ -z "${beta}" || -z "${latest}" ]] || npm exec --yes --package=semver@7.7.3 -- semver -p -r ">${latest}" "${beta}" > /dev/null; then
+              # Left out only when beta is surely not ahead: an unresolved tag,
+              # or a comparison that fails, keeps the leg (it then shows red),
+              # so a lookup hiccup never closes the beta issue. SemVer
+              # precedence, in node: no download that could fail.
+              ahead=0
+              if [[ -n "${beta}" && -n "${latest}" ]]; then
+                node -e '
+                  const parse = (v) => { const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(v); if (!m) process.exit(2); return { core: m.slice(1, 4).map(Number), pre: m[4] ? m[4].split(".") : [] } };
+                  const [b, l] = [parse(process.argv[1]), parse(process.argv[2])];
+                  const cmp = (x, y) => { const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y); return nx && ny ? Number(x) - Number(y) : nx ? -1 : ny ? 1 : x < y ? -1 : x > y ? 1 : 0 };
+                  let d = 0;
+                  for (let i = 0; i < 3 && d === 0; i += 1) d = b.core[i] - l.core[i];
+                  if (d === 0) d = !b.pre.length && !l.pre.length ? 0 : !b.pre.length ? 1 : !l.pre.length ? -1 : 0;
+                  for (let i = 0; d === 0 && b.pre.length && i < Math.max(b.pre.length, l.pre.length); i += 1) d = i >= b.pre.length ? -1 : i >= l.pre.length ? 1 : cmp(b.pre[i], l.pre[i]);
+                  process.exit(d > 0 ? 0 : 1);
+                ' "${beta}" "${latest}" || ahead=$?
+              fi
+              if [[ -z "${beta}" || -z "${latest}" || "${ahead}" != 1 ]]; then
                 add beta "${beta}"
               else
                 not_run="$(jq -c --arg why "npm's beta tag (${beta}) is not ahead of latest (${latest})" '. + {beta: $why}' <<< "${not_run}")"

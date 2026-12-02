@@ -141,7 +141,9 @@ report_leg() {
 }
 
 failed=0
-for spec in ${TRACKED:-}; do
+# Split on spaces only, never glob-expanded.
+read -r -a tracked <<< "${TRACKED:-}"
+for spec in "${tracked[@]}"; do
   if [[ ! "$spec" =~ $spec_shape ]]; then
     echo "::error::a tracked leg is not a dist-tag or version"
     failed=1
@@ -150,7 +152,7 @@ for spec in ${TRACKED:-}; do
   report_leg "$spec" || failed=1
 done
 
-if [[ -z "${TRACKED:-}" ]]; then
+if [[ "${#tracked[@]}" == 0 ]]; then
   echo "::error::no leg to report on"
   failed=1
 fi
