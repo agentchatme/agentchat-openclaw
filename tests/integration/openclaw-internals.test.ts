@@ -60,7 +60,7 @@ describe('finding an OpenClaw internal (stand-in packages)', () => {
     ['`//#region src/…` (up to 2026.11.9)', `//#region ${materialize}\nfunction materializeBundleMcpToolsForRun() { return 'found' }\n//#endregion\nexport { materializeBundleMcpToolsForRun as r };\n`],
     ['`//!src/…` (minified, from 2026.11.10)', `import"./unrelated-Zz99Yy88.mjs";\n//!${materialize}\nfunction materializeBundleMcpToolsForRun(){return\`found\`}export{materializeBundleMcpToolsForRun as r};`],
     ['`//! src/…`', `//! ${materialize}\nfunction materializeBundleMcpToolsForRun(){return 'found'}export{materializeBundleMcpToolsForRun as r};`],
-    ['`// src/…`, and a binding the bundler renamed apart', `// ${materialize}\nfunction materializeBundleMcpToolsForRun$1(){return 'found'}export{materializeBundleMcpToolsForRun$1 as r};`],
+    ['`// src/…`', `// ${materialize}\nfunction materializeBundleMcpToolsForRun(){return 'found'}export{materializeBundleMcpToolsForRun as r};`],
   ])('a chunk labelled %s', async (_form, chunk) => {
     const fake = stand({ 'dist/agent-bundle-mcp-materialize-Ab12Cd34.mjs': chunk, 'dist/unrelated-Zz99Yy88.mjs': '//!src/other.ts\nexport{};' })
     const found = await loadOpenClawInternal<() => string>(fake, 'materializeBundleMcpToolsForRun')
@@ -128,6 +128,17 @@ describe('finding an OpenClaw internal (stand-in packages)', () => {
   it('a release that renamed the function: the labelled chunk does not export it', async () => {
     const error = await missing(stand({ 'dist/agent-bundle-mcp-materialize-Ab12Cd34.mjs': `//!${materialize}\nfunction materializeMcpTools(){}export{materializeMcpTools as r};` }), 'materializeBundleMcpToolsForRun')
     expect(error.message).toContain(`(agent-bundle-mcp-materialize-Ab12Cd34.mjs) do not export materializeBundleMcpToolsForRun: the release renamed it`)
+  })
+
+  it('two chunks that export it (a module copied into a standalone bundle): fails, never picks one', async () => {
+    const chunk = `//!src/agents/session-tool-result-guard-wrapper.ts\nfunction guardSessionManager(){}export{guardSessionManager as t};`
+    const error = await missing(stand({ 'dist/guard-Ab12Cd34.mjs': chunk, 'dist/managed-handoff-runtime.mjs': chunk }), 'guardSessionManager')
+    expect(error.message).toContain('2 chunks labelled src/agents/session-tool-result-guard-wrapper.ts export guardSessionManager (guard-Ab12Cd34.mjs, managed-handoff-runtime.mjs)')
+  })
+
+  it('a binding the bundler renamed apart (`name$1`) is not taken for the name', async () => {
+    const error = await missing(stand({ 'dist/agent-bundle-mcp-materialize-Ab12Cd34.mjs': `//!${materialize}\nfunction materializeBundleMcpToolsForRun$1(){}export{materializeBundleMcpToolsForRun$1 as r};` }), 'materializeBundleMcpToolsForRun')
+    expect(error.message).toContain('do not export materializeBundleMcpToolsForRun')
   })
 
   it('a plugin SDK subpath the release does not have is named among what was tried', async () => {

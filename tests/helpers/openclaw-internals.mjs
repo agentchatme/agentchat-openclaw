@@ -91,7 +91,7 @@ export function openclawInternalsNeeded(version) {
 const SOURCE_LABEL = /^\/\/(?:#region |! ?| )(src\/\S+)$/gm
 
 export class OpenClawInternalMissing extends Error {
-  constructor(openclaw, name, spec, tried, labelledFiles, index) {
+  constructor(openclaw, name, spec, tried, labelledFiles, exporting, index) {
     const where = `OpenClaw ${openclaw.version} (${openclaw.dir})`
     const sources = spec.sources.join(' or ')
     let cause
@@ -99,6 +99,8 @@ export class OpenClawInternalMissing extends Error {
       cause = `none of its ${index.files} dist files carries a source label this harness reads (//#region src/…, //!src/…): the release changed how its build labels modules`
     } else if (labelledFiles.length === 0) {
       cause = `no dist chunk is labelled ${sources}: the release moved or renamed that file`
+    } else if (exporting.length > 1) {
+      cause = `${exporting.length} chunks labelled ${sources} export ${name} (${exporting.join(', ')}): copies of one module, and the harness does not guess which one OpenClaw runs`
     } else {
       cause = `the chunks labelled ${sources} (${labelledFiles.join(', ')}) do not export ${name}: the release renamed it or moved it to another file`
     }
@@ -134,13 +136,19 @@ export async function loadOpenClawInternal(openclaw, name) {
   const dist = join(openclaw.dir, 'dist')
   const index = labelIndex(dist)
   const labelledFiles = [...new Set(spec.sources.flatMap((source) => index.bySource.get(source) ?? []))]
-  for (const file of labelledFiles) {
+  // Exactly one chunk may export it. A bundle that inlines its own copy of a
+  // module (a standalone entry) would hand back a separate instance, whose
+  // state the code under test never sees: two candidates fail, never a guess.
+  const exporting = labelledFiles.flatMap((file) => {
     const alias = exportedAs(readFileSync(join(dist, file), 'utf8'), name)
-    if (!alias) continue
+    return alias ? [{ file, alias }] : []
+  })
+  if (exporting.length === 1) {
+    const [{ file, alias }] = exporting
     const module = await import(pathToFileURL(join(dist, file)).href)
     if (module[alias] !== undefined) return module[alias]
   }
-  throw new OpenClawInternalMissing(openclaw, name, spec, tried, labelledFiles, index)
+  throw new OpenClawInternalMissing(openclaw, name, spec, tried, labelledFiles, exporting.map(({ file }) => file), index)
 }
 
 /** The file `openclaw/plugin-sdk/<subpath>` resolves to for `import`, from the package's `exports`. */
@@ -178,14 +186,17 @@ function labelIndex(dist) {
 }
 
 /**
- * The name a chunk's final `export { local as alias, … }` gives `name`: its
- * own binding, else one the bundler renamed apart (`name$1`).
+ * The name a chunk's final `export { local as alias, … }` gives `name`. Only
+ * the binding by its own name: OpenClaw's build keeps top-level names
+ * (`mangle: { toplevel: false, keepNames: true }`, tsdown.config.ts), and a
+ * binding the bundler renamed apart (`name$1`) may be another module's.
  */
 function exportedAs(source, name) {
   const statement = [...source.matchAll(/export\s*\{([^}]*)\}\s*;?\s*$/gm)].pop()
   if (!statement?.[1]) return undefined
-  const parts = statement[1].split(',').map((part) => part.trim().split(/\s+as\s+/))
-  const renamed = new RegExp(`^${name}\\$\\d+$`)
-  const match = parts.find(([local]) => local === name) ?? parts.find(([local]) => local !== undefined && renamed.test(local))
-  return match ? (match[1] ?? match[0]) : undefined
+  for (const part of statement[1].split(',')) {
+    const [local, alias] = part.trim().split(/\s+as\s+/)
+    if (local === name) return alias ?? local
+  }
+  return undefined
 }

@@ -6,9 +6,11 @@
 #
 # The issue is the open issue with the title below, created by
 # github-actions[bot]:
-#   green run (the job succeeded) → comment and close it;
-#   anything else                 → comment on it with the job's result and
-#                                   its red steps, or open it.
+#   green run (the job succeeded) → comment on it and close it (every open
+#                                   one with that title, should a lookup
+#                                   failure have opened a second);
+#   anything else                 → comment on the oldest with the job's
+#                                   result and its red steps, or open it.
 # A job that timed out or lost its runner can report `cancelled`; that is red.
 # A run that was itself cancelled (a newer run superseded it) never gets here:
 # the job runs only when `!cancelled()`.
@@ -34,9 +36,10 @@ else
   TITLE="Nightly (dispatch test): the plugin fails against the newest OpenClaw"
 fi
 
-open_issue() {
+# Every open issue with the title, oldest first, one number per line.
+open_issues() {
   gh api -X GET "repos/$GH_REPO/issues" -f state=open -f creator='github-actions[bot]' -f per_page=100 --paginate \
-    | jq -rs --arg title "$TITLE" '[.[][] | select(.pull_request == null and .title == $title) | .number] | first // empty'
+    | jq -rs --arg title "$TITLE" '[.[][] | select(.pull_request == null and .title == $title) | .number] | sort | .[]'
 }
 
 # The job and each step that did not succeed. filter=latest: each job's newest
@@ -49,7 +52,8 @@ red_steps() {
 }
 
 lookup_ok=1
-issue="$(open_issue)" || { echo "::warning::could not look up the open nightly issue"; issue=""; lookup_ok=0; }
+issues="$(open_issues)" || { echo "::warning::could not look up the open nightly issue"; issues=""; lookup_ok=0; }
+issue="$(head -n 1 <<< "$issues")"
 
 release="openclaw@${OPENCLAW_SPEC:-latest}"
 if [[ -n "${OPENCLAW_VERSION:-}" ]]; then
@@ -61,13 +65,15 @@ if [[ "$JOB_RESULT" == success ]]; then
     echo "::error::green, but the open nightly issue could not be looked up to close it"
     exit 1
   fi
-  if [[ -n "$issue" ]]; then
-    gh issue comment "$issue" --body "Green again: every step passed against $release in $RUN_URL. Closing."
-    gh issue close "$issue" --reason completed
-    echo "Green: closed #$issue."
-  else
+  if [[ -z "$issues" ]]; then
     echo "Green: no open nightly issue."
+    exit 0
   fi
+  while read -r number; do
+    gh issue comment "$number" --body "Green again: every step passed against $release in $RUN_URL. Closing."
+    gh issue close "$number" --reason completed
+    echo "Green: closed #$number."
+  done <<< "$issues"
   exit 0
 fi
 
@@ -80,9 +86,13 @@ body="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nightly-issue.md"
   # One echo per paragraph: GitHub shows a line break inside an issue paragraph as a break.
   echo "What a red step means. **Resolve** or **Install**: npm could not give that release, or it does not run on the job's Node line. **Test (the plugin's suite)**: the newest OpenClaw changed something the plugin uses, or something dated in the suite came due (the same test then fails in ci.yml). **Test (how OpenClaw stores hosted calls)**: OpenClaw now stores hosted AgentChat calls differently, so the plugin's count of them may be wrong on this release; or, when the \`openclaw-internals\` test is red, the test harness lost track of OpenClaw's code and those rows are unverified (\`tests/helpers/openclaw-internals.mjs\`). **Use OpenClaw's zod**: OpenClaw moved to a zod outside the plugin's range. **Type-check** or **Build**: OpenClaw's plugin SDK types or exports changed."
   echo
-  echo "Every step runs once the install worked, so each red one is its own finding. Run: $RUN_URL"
+  echo "Each check runs once the install worked, whatever the others did (the type-check and the build once OpenClaw's zod is in the tree), so each red step is its own finding. Run: $RUN_URL"
   echo
-  echo "Every red scheduled run comments here; the next green scheduled run closes this issue (\`.github/workflows/openclaw-latest.yml\`)."
+  if [[ "${EVENT_NAME:-}" == schedule ]]; then
+    echo "Every red scheduled run comments here; the next green scheduled run closes this issue (\`.github/workflows/openclaw-latest.yml\`)."
+  else
+    echo "A test of the report itself: every red dispatch with report_issue comments here, and the next green one closes this issue. The nightly's own issue is separate (\`.github/workflows/openclaw-latest.yml\`)."
+  fi
 } > "$body"
 
 if [[ -n "$issue" ]]; then

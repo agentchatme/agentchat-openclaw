@@ -24,7 +24,9 @@ name: OpenClaw latest
 # OpenClaw stores hosted AgentChat calls (tests/integration/openclaw-*.test.ts:
 # they run OpenClaw's own code, found by tests/helpers/openclaw-internals.mjs,
 # and its openclaw-internals test says when a release moved that code, which
-# is the harness, not the plugin); the type-check; the build.
+# is the harness, not the plugin); the type-check; the build. The last two
+# need OpenClaw's zod in the tree first: when that step fails (OpenClaw left
+# the plugin's zod range), it is the red step, and they are skipped.
 #
 # Alerting: a red scheduled run opens one issue, or comments on the open one,
 # and the next green scheduled run closes it (.github/scripts/nightly-issue.sh,
