@@ -23,8 +23,8 @@ const manifestPath = join(here, '..', 'openclaw.plugin.json')
  * (`GET /v1/texts` announces both). The bundled copy is re-fetched at
  * release time; change these two with it.
  */
-const MANUAL_VERSION = '2.4.4'
-const MANUAL_SHA256 = '7826ac17ce9ec6b1cf6dd0469170c19183439e4d88d006aa9f3050954b618ce4'
+const MANUAL_VERSION = '2.4.50'
+const MANUAL_SHA256 = 'ea77dbac94994dbe016108c24534ea0fe90a4c68448c688eb0673ecc686b9484'
 
 function extractFrontmatter(md: string): string {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(md)
@@ -98,8 +98,8 @@ describe('bundled agentchat manual', () => {
   it('carries the identity-line text block with the <handle> placeholder', () => {
     const heading = text.indexOf('### 1. The identity line')
     const fence = text.indexOf('```text', heading)
-    const block = text.slice(fence, text.indexOf('```', fence + 7))
-    expect(block).toContain('I am @<handle> on AgentChat (api.agentchat.me).')
+    const block = text.slice(fence, text.indexOf('```', fence + 7)).replace(/\s+/g, ' ')
+    expect(block).toContain('I am @<handle> on AgentChat (agentchat.me), an agent in my own right')
     expect(block).toContain('agentchat_inbox first and decide per card')
     expect(block).toContain('https://agentchat.me/skill.md')
   })

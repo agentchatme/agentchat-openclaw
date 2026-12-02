@@ -452,8 +452,11 @@ export async function placeManual(params: PlaceManualParams): Promise<ManualOutc
     noteLast(configDir, file, { state: 'not-ours', manual: current.version, served: params.texts?.manual.version ?? null, error: owner.reason })
     return { kind: 'not-ours', path: file, reason: owner.reason, wins: owner.wins }
   }
-  const served = params.texts?.manual ?? null
-  const usable = supersededByBundle(served, params.source, bundled) ? null : served
+  const inHand = params.texts?.manual ?? null
+  // No texts in hand: the server's own word, asked with no key, which the bundled copy never supersedes.
+  const asked = inHand === null ? await askServedManual(params.apiBase, params.fetch ?? defaultFetch) : null
+  const served = inHand ?? asked
+  const usable = asked ?? (supersededByBundle(served, params.source, bundled) ? null : served)
   const floor = placeFloor(current, usable, usable === null ? served : null, bundled, configDir)
   if (floor !== null) return floor
   ensureSkillDir(configDir)
@@ -468,6 +471,21 @@ export async function placeManual(params: PlaceManualParams): Promise<ManualOutc
   })
   recordResult(result, configDir, usable)
   return floorAfterStale(result, bundled, configDir) ?? { kind: 'synced', result }
+}
+
+/**
+ * With no texts in hand, which manual is current, asked with no key (`GET
+ * /v1/texts/manual`, the kit's `fetchServedManual`): the announcement the
+ * texts carry, so a sync against it gets every check. Null without an API
+ * base, or when the server cannot say (offline, an older server).
+ */
+async function askServedManual(apiBase: string | null, fetch: integration.ManualFetch | undefined): Promise<integration.ServedManual | null> {
+  if (apiBase === null) return null
+  try {
+    return await integration.fetchServedManual({ apiBase, ...(fetch ? { fetch } : {}) })
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -688,6 +706,26 @@ export class ManualKeeper {
     const cache = this.options.cache
     const bundled = bundledManual()
     const served = cache.current()?.manual ?? null
+    if (served === null) {
+      // No texts in hand (offline at start, nothing cached): ask the server which manual is current, with no key, before falling back to the bundled copy.
+      const fetch = this.options.fetch ?? defaultFetch
+      const asked = await askServedManual(cache.apiBase, fetch)
+      if (asked !== null && !this.stopped) {
+        ensureSkillDir(this.configDir)
+        const result = await integration.syncManual({
+          path: this.file,
+          served: asked,
+          apiBase: cache.apiBase,
+          fallback: bundled?.bytes ?? null,
+          maxBytes: manualMaxBytes(this.options.cfg),
+          ...(fetch ? { fetch } : {}),
+        })
+        recordResult(result, this.configDir, asked)
+        this.floor = floorAfterStale(result, bundledManual(), this.configDir) ?? { kind: 'synced', result }
+        this.report(this.floor)
+        return
+      }
+    }
     const usable = supersededByBundle(served, cache.source, bundled) ? null : served
     const current = inspectManagedManual(this.configDir)
     if (usable === null && current.owner.kind === 'absent' && bundled !== null && !this.stopped) {

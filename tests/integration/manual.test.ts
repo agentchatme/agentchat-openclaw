@@ -82,6 +82,25 @@ const refusing = vi.fn(async (url: string): Promise<Response> => {
   throw new Error(`fetch failed (${url})`)
 })
 
+/** Where the server says which manual is current, with no key. */
+const ANNOUNCE_URL = `${API_BASE}/v1/texts/manual`
+
+/** The server with no key: `GET /v1/texts/manual` announces `bytes` at `version`, and the manual URL serves them. Records each call and its Authorization header. */
+function announcing(bytes: Buffer, version: string) {
+  const calls: string[] = []
+  const authorization: Array<string | null> = []
+  const fetch = vi.fn(async (url: string, init: RequestInit): Promise<Response> => {
+    calls.push(url)
+    authorization.push(new Headers(init.headers).get('authorization'))
+    if (url === ANNOUNCE_URL) {
+      return Response.json({ version: '1', manual: { url: MANUAL_URL, version, sha256: sha(bytes) } })
+    }
+    if (url === MANUAL_URL) return new Response(new Uint8Array(bytes), { status: 200, headers: { 'content-type': 'text/markdown' } })
+    throw new Error(`unexpected ${url}`)
+  })
+  return { fetch, calls, authorization }
+}
+
 let configDir: string
 let file: string
 beforeEach(() => {
@@ -124,13 +143,36 @@ describe('placeManual — one sync, for setup, re-enable and doctor --fix', () =
     const outcome = await placeManual({ texts: null, source: 'none', apiBase: API_BASE, configDir, fetch: refusing })
     expect(outcome.kind).toBe('synced')
     expect(fs.readFileSync(file)).toEqual(BUNDLED)
-    expect(refusing).not.toHaveBeenCalled()
+    // Only the question which manual is current (no key), which went unanswered: no download.
+    expect(refusing.mock.calls.map((call) => call[0])).toEqual([ANNOUNCE_URL])
     const record = readManualRecord(configDir)
     expect(record?.written).toMatchObject({ sha256: BUNDLED_MANUAL_SHA256, manual: BUNDLED_MANUAL_VERSION })
     expect(inspectManagedManual(configDir).owner.kind).toBe('ours')
     const step = manualStep(outcome)
     expect(step.status).toBe('changed')
     expect(formatPlacement([step])[0]).toBe(`✓ manual: bundled copy ${BUNDLED_MANUAL_VERSION} → ${file} (no served version in hand to check it against)`)
+  })
+
+  it('no texts in hand, and the server says which manual is current with no key: that manual is downloaded and placed, not the bundled copy', async () => {
+    const newer = manualAt('9.0.0')
+    const { fetch, calls, authorization } = announcing(newer, '9.0.0')
+    const outcome = await placeManual({ texts: null, source: 'none', apiBase: API_BASE, configDir, fetch })
+    expect(calls).toEqual([ANNOUNCE_URL, MANUAL_URL])
+    expect(authorization).toEqual([null, null])
+    expect(fs.readFileSync(file)).toEqual(newer)
+    expect(outcome).toMatchObject({ kind: 'synced', result: { state: 'updated', source: 'download', version: '9.0.0', upToDate: true } })
+    expect(readManualRecord(configDir)?.written).toMatchObject({ sha256: sha(newer), manual: '9.0.0' })
+  })
+
+  it('no texts in hand: the keyless announcement gets the same checks — other bytes than its sha256 are refused, the bundled copy placed', async () => {
+    const newer = manualAt('9.0.0')
+    const { fetch } = announcing(newer, '9.0.0')
+    const tampered = vi.fn(async (url: string, init: RequestInit) =>
+      url === MANUAL_URL ? new Response(new Uint8Array(manualAt('9.0.0').subarray(0, 64)), { status: 200 }) : fetch(url, init),
+    )
+    const outcome = await placeManual({ texts: null, source: 'none', apiBase: API_BASE, configDir, fetch: tampered })
+    expect(fs.readFileSync(file)).toEqual(BUNDLED)
+    expect(outcome.kind).toBe('synced')
   })
 
   it('first install with AgentChat reachable but the download failing: the bundled copy, and a warning naming both versions', async () => {
@@ -442,6 +484,21 @@ describe('ManualKeeper — the kit ManualSync for the gateway, behind the owners
     await keeper.start()
     expect(fs.readFileSync(file)).toEqual(BUNDLED)
     expect(lines.info).toHaveBeenCalledWith(`[agentchat] manual: bundled copy ${BUNDLED_MANUAL_VERSION} → ${file} (no served version in hand to check it against)`)
+    keeper.stop()
+    cache.stop()
+  })
+
+  it('offline texts at start, but the server says which manual is current with no key: that manual is placed, not the bundled copy', async () => {
+    const { cache } = cacheWith(null)
+    await cache.start()
+    const newer = manualAt('9.0.0')
+    const { fetch, calls } = announcing(newer, '9.0.0')
+    const lines = log()
+    const keeper = new ManualKeeper({ cache, configDir, log: lines, fetch })
+    await keeper.start()
+    expect(calls).toEqual([ANNOUNCE_URL, MANUAL_URL])
+    expect(fs.readFileSync(file)).toEqual(newer)
+    expect(lines.info).toHaveBeenCalledWith(`[agentchat] manual: 9.0.0 downloaded from ${MANUAL_URL} → ${file}`)
     keeper.stop()
     cache.stop()
   })
