@@ -147,7 +147,7 @@ describe('the channel is passed as --channel agentchat, never as a bare argument
       'an API key is required — pass --token-file <path> (a file that holds only the key; - reads it from standard input); ' +
         'or, to register a new agent or recover a lost key (email code), open the setup wizard: ' +
         '`openclaw channels add --channel agentchat` with no other option (OpenClaw before 2026.8: `openclaw channels add`, then pick AgentChat). ' +
-        "Where nobody answers prompts (an agent's own terminal, a script), set up one step per command: " +
+        'An agent in its own terminal, or a script, uses the commands made for it instead of driving the wizard: ' +
         '`openclaw agentchat register --email <email> --handle <handle>` sends a code to that email, `openclaw agentchat register --code <code>` finishes; ' +
         '`openclaw agentchat doctor` says what is left',
     )

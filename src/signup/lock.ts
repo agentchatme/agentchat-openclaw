@@ -1,0 +1,130 @@
+/**
+ * One sign-up command at a time per account: `signup.lock` beside the
+ * sign-up file.
+ *
+ * Taken with an exclusive create (`O_CREAT | O_EXCL`, the `wx` flag): two
+ * commands can never both hold it. It holds the holder's process id, when
+ * that process started, when it took the lock, and a random token. A lock
+ * whose process is gone is stale and is taken over; so is one older than
+ * `STALE_AFTER_MS`, far longer than any sign-up command runs, which also
+ * covers a process id reused by an unrelated process. The holder removes it
+ * when done, only while it still holds its own token.
+ *
+ * Local filesystem only. (OpenClaw's own file lock is a private SDK
+ * subpath from 2026.12 on, so the plugin keeps this one.)
+ */
+
+import { randomBytes } from 'node:crypto'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+
+export const LOCK_FILE = 'signup.lock'
+/** No sign-up command holds the lock this long: one AgentChat call, one config write, the placement. */
+export const STALE_AFTER_MS = 10 * 60_000
+
+export interface LockHolder {
+  readonly pid: number
+  /** When the holding process started (epoch ms). */
+  readonly processStartedAt: number
+  /** When it took the lock (epoch ms). */
+  readonly takenAt: number
+  readonly token: string
+}
+
+export interface LockOptions {
+  readonly now?: () => number
+  /** Whether a process id is alive (tests). */
+  readonly alive?: (pid: number) => boolean
+  readonly pid?: number
+}
+
+export const LOCK_BUSY: unique symbol = Symbol('lock busy')
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+function readHolder(file: string): LockHolder | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>
+    const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+    const pid = num(raw.pid)
+    const takenAt = num(raw.taken_at)
+    if (pid === null || takenAt === null || typeof raw.token !== 'string') return null
+    return { pid, processStartedAt: num(raw.process_started_at) ?? 0, takenAt, token: raw.token }
+  } catch {
+    return null
+  }
+}
+
+/** Is the lock in `file` held by a live command? An unreadable lock counts as held until it is stale by age. */
+function isStale(file: string, options: LockOptions): boolean {
+  const now = options.now?.() ?? Date.now()
+  const holder = readHolder(file)
+  if (holder === null) {
+    try {
+      return now - fs.statSync(file).mtimeMs > STALE_AFTER_MS
+    } catch {
+      return true
+    }
+  }
+  if (now - holder.takenAt > STALE_AFTER_MS) return true
+  return !(options.alive ?? processAlive)(holder.pid)
+}
+
+/** Take the lock: the token, or LOCK_BUSY when a live command holds it. Throws when the directory cannot be written. */
+export function acquireSignupLock(dir: string, options: LockOptions = {}): string | typeof LOCK_BUSY {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const file = path.join(dir, LOCK_FILE)
+  const now = options.now?.() ?? Date.now()
+  const pid = options.pid ?? process.pid
+  const token = randomBytes(8).toString('hex')
+  const body = `${JSON.stringify({ pid, process_started_at: Math.round(Date.now() - process.uptime() * 1000), taken_at: now, token })}\n`
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600)
+      try {
+        fs.writeSync(fd, body)
+      } finally {
+        fs.closeSync(fd)
+      }
+      return token
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err
+      if (!isStale(file, options)) return LOCK_BUSY
+      try {
+        fs.unlinkSync(file) // stale: its holder is gone
+      } catch {
+        // someone else took it over first; the next try says
+      }
+    }
+  }
+  return LOCK_BUSY
+}
+
+/** Give the lock back, only while it is still ours. Never throws. */
+export function releaseSignupLock(dir: string, token: string): void {
+  const file = path.join(dir, LOCK_FILE)
+  if (readHolder(file)?.token !== token) return
+  try {
+    fs.unlinkSync(file)
+  } catch {
+    // already gone
+  }
+}
+
+/** Run `fn` holding the lock; LOCK_BUSY when another live command holds it. */
+export async function withSignupLock<T>(dir: string, fn: () => Promise<T>, options: LockOptions = {}): Promise<T | typeof LOCK_BUSY> {
+  const token = acquireSignupLock(dir, options)
+  if (token === LOCK_BUSY) return LOCK_BUSY
+  try {
+    return await fn()
+  } finally {
+    releaseSignupLock(dir, token)
+  }
+}

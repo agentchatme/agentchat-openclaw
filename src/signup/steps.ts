@@ -70,13 +70,16 @@ export const KEY_KEPT =
 export interface StartInput {
   readonly email?: string | undefined
   readonly handle?: string | undefined
+  /** Carried into a register command printed again, so a retry keeps the name. */
+  readonly displayName?: string | undefined
 }
 
 /** The command that starts `kind` (sends a code), with what is known; `<email>` / `<handle>` for what is not. */
 export function startCommand(kind: SignupKind, input: StartInput = {}, extra = ''): string {
   const email = input.email ? shellValue(input.email) : '<email>'
   const handle = input.handle ? shellValue(input.handle) : '<handle>'
-  return agentchatCommand(`${kind} --email ${email} --handle ${handle}${extra}`)
+  const name = kind === 'register' && input.displayName ? ` --display-name ${shellValue(input.displayName)}` : ''
+  return agentchatCommand(`${kind} --email ${email} --handle ${handle}${name}${extra}`)
 }
 
 /** The command that submits the emailed code. */
@@ -107,36 +110,84 @@ export function signUpSteps(): string[] {
 // ─── the restart the hosted tools need ───────────────────────────────────
 
 /**
- * Who restarts the gateway after a key is placed, and how. OpenClaw reads
- * its state-dir `.env` (where the hosted tools' `${AGENTCHAT_API_KEY}`
- * comes from) only when the gateway starts, so a new key needs one restart.
+ * Who restarts the gateway when the key changes, and how. OpenClaw reads its
+ * state-dir `.env` (where the hosted tools' `${AGENTCHAT_API_KEY}` comes
+ * from) when it reads a config, but never overrides a variable already set
+ * (OpenClaw 2026.12.1 `src/config/io.snapshot.ts:101`, `src/infra/dotenv.ts`
+ * 318-327). A first key therefore needs no restart when the config is
+ * written through the running gateway (`config.patch`); a changed key
+ * (a recovery, another key signed in) needs one.
  *
  * - `gateway_tool`: the person restarts it (`/restart` in a chat with the
- *   agent, or `openclaw gateway restart`), or asks the agent to, and the
- *   agent restarts it with OpenClaw's own `gateway` tool.
+ *   agent, or `openclaw gateway restart`), or says yes and the agent
+ *   restarts it through `dispatch_action` with the `gateway` tool. In
+ *   OpenClaw 2026.12.1 `gateway` is a deferred tool: called directly it
+ *   fails ("Tool … is deferred … Call dispatch_action with id …"), so the
+ *   step names `dispatch_action` exactly. The restart waits until the turn
+ *   ends and takes about a minute (live, lab 2026-12-02).
  * - `agent_command`: as above, but the agent runs `openclaw gateway
- *   restart` itself when asked.
+ *   restart` itself when the person says yes.
  * - `person`: only the person restarts it.
  *
- * Which of these works on OpenClaw is being verified live in the lab; this
- * one constant switches every place the step is said.
+ * One constant switches every place the step is said.
  */
 export type RestartRoute = 'gateway_tool' | 'agent_command' | 'person'
 export const RESTART_ROUTE: RestartRoute = 'gateway_tool'
 
-/** The restart step, for `route` (default `RESTART_ROUTE`). */
-export function restartStep(route: RestartRoute = RESTART_ROUTE): string {
+/** How the agent restarts the gateway with its own tool (OpenClaw's deferred `gateway` tool, through `dispatch_action`). */
+export const DISPATCH_RESTART = '`dispatch_action` with {"id":"gateway","args":{"action":"restart"}}'
+
+/**
+ * The restart step, for `route` (default `RESTART_ROUTE`). `unsure`: the
+ * running gateway did not answer, so whether it has the key is not known.
+ */
+export function restartStep(route: RestartRoute = RESTART_ROUTE, unsure?: string): string {
   const restart = `\`${openclawCommand('gateway restart')}\``
-  const why = 'One gateway restart is left: OpenClaw reads its .env only when the gateway starts, and the hosted AgentChat tools need the key from it.'
-  const after = `The restart ends your current turn, so tell your person before it happens. Afterwards \`${DOCTOR_COMMAND()}\` says what is left.`
+  const why =
+    unsure === undefined
+      ? "One gateway restart is left: the gateway's hosted AgentChat tools still have no key or the old one, and a variable the gateway already has is replaced only when it starts."
+      : `Whether the running gateway's hosted AgentChat tools have the key cannot be told (the gateway did not answer: ${unsure}). If a gateway runs, one restart is left: it reads the key when it starts.`
+  const timing = 'The restart waits until your current turn ends and takes about a minute: tell your person before it happens.'
+  const after = `Afterwards \`${DOCTOR_COMMAND()}\` says what is left.`
   switch (route) {
     case 'gateway_tool':
-      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or they ask you to, and you restart it with your gateway tool (action "restart"). ${after}`
+      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or, with their yes, you restart it yourself with ${DISPATCH_RESTART} (the gateway tool is deferred: call it only through dispatch_action). ${timing} ${after}`
     case 'agent_command':
-      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or they ask you to, and you run ${restart} yourself. ${after}`
+      return `${why} Ask your person for it: they send /restart in a chat with you, or run ${restart}; or, with their yes, you run ${restart} yourself. ${timing} ${after}`
     case 'person':
-      return `${why} Ask your person to send /restart in a chat with you, or to run ${restart}; never restart it yourself, since it ends your turn. Afterwards \`${DOCTOR_COMMAND()}\` says what is left.`
+      return `${why} Ask your person to send /restart in a chat with you, or to run ${restart}; never restart it yourself. ${timing} ${after}`
   }
+}
+
+// ─── a code whose answer was lost, or failed on AgentChat's side ─────────
+//
+// The server ends the pending code before it creates the account, so after a
+// 5xx or no answer at the verify step the account may exist or not. Never a
+// guess and never "a different handle": AgentChat's public profile
+// (`GET /v1/agents/<handle>`, no key) says which. The same words serve every
+// integration that signs up one step per command.
+
+/** The account exists: the code most likely made it, and only its key is missing. */
+export function accountMadeLine(handle: string): string {
+  return `@${handle} exists on AgentChat: the code most likely created it, but its key did not reach this machine.`
+}
+
+export function accountMadeStep(input: StartInput): string {
+  return `get its key with ${startCommand('recover', input)} (the code goes to the same email), never a sign-up with a different handle.`
+}
+
+/** No account was made. */
+export function noAccountLine(handle: string): string {
+  return `No account @${handle} was made.`
+}
+
+/** Whether the account was made cannot be told yet. */
+export function cannotTellLine(handle: string, why: string): string {
+  return `Whether the account @${handle} was made cannot be told yet (AgentChat's answer to the check did not come: ${why}).`
+}
+
+export function cannotTellStep(): string {
+  return `run \`${DOCTOR_COMMAND()}\` in a minute: it checks again. Meanwhile never sign up with a different handle.`
 }
 
 /** Nothing left to set up. */

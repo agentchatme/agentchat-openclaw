@@ -54,7 +54,6 @@ import { turnEndOf } from '../integration/turns.js'
 import { readAgentChatCalls } from '../integration/run.js'
 import { getPluginRuntime } from '../integration/runtime-holder.js'
 import { removeOldStateFiles } from '../integration/state.js'
-import { recordGatewayStart } from '../integration/gateway-record.js'
 import { anchorRemedy, followIdentityLine } from '../integration/placement.js'
 import { NIX_MODE_ERROR_CODE, clientIdentityText, refreshHostedMcpEntry, toolsUseOtherKey, type ConfigMutator } from '../integration/mcp.js'
 import {
@@ -326,10 +325,6 @@ export const agentchatGatewayAdapter: ChannelGatewayAdapter<AgentchatResolvedAcc
     // a key change, on the old key, without tools) while health stays
     // green. Refused, in plain words; a restart from a clean shell fixes it.
     const envKey = readApiKeyVariable()
-    // Which key this process's hosted tools use (its digest, never the key):
-    // `openclaw agentchat doctor` and the sign-up commands, which run in
-    // another process, read it to know whether a restart is still left.
-    recordGatewayStart(ctx.accountId, envKey)
     const keyMismatch = refusal === null && toolsUseOtherKey(ctx.cfg, config.apiBase, config.apiKey, envKey) ? gatewayKeyMismatch(config.apiKey, envKey) : null
     const client = getClient({ accountId: ctx.accountId, config })
     // The identity line is this account's only when nothing is refused.

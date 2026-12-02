@@ -138,6 +138,18 @@ export function describeMcpEntry(cfg: unknown, apiBase: string = DEFAULT_API_BAS
 }
 
 /**
+ * The key a config's `${AGENTCHAT_API_KEY}` may have been resolved with,
+ * among `keys` (the account's key, the one it replaces, the variable a
+ * process holds): the first that makes the entry ours, so a config read by a
+ * process that still holds the old key is not taken for a hand-written
+ * entry. `keys[0]` when none does.
+ */
+export function entryKeyAmong(cfg: unknown, apiBase: string, keys: ReadonlyArray<string | null | undefined>): string | undefined {
+  const present = keys.filter((key): key is string => typeof key === 'string' && key.length > 0)
+  return present.find((key) => describeMcpEntry(cfg, apiBase, key) !== 'user_managed') ?? present[0]
+}
+
+/**
  * URL is the hosted endpoint and the transport is Streamable HTTP; the
  * Authorization header, when present, is either the `${AGENTCHAT_API_KEY}`
  * template or — after OpenClaw's env substitution — a bearer equal to the

@@ -60,6 +60,8 @@ import {
 import { checkApiKey, type KeyCheck } from './setup-client.js'
 import { registerReleaseGatewayMethod } from './binding/release.js'
 import { registerAgentchatCli } from './binding/cli.js'
+import { registerSetupSection } from './signup/prompt-section.js'
+import { registerToolsKeyMethod } from './binding/tools-key.js'
 import { registerRunObserver } from './binding/run-observer.js'
 
 import {
@@ -332,7 +334,7 @@ export const agentchatSetupAdapter: BaseSetupAdapter & {
       return (
         `an API key is required — pass ${TOKEN_FILE_HINT}; or, to register a new agent or recover a lost key (email code), open the setup wizard: ` +
         `\`${openclawCommand('channels add --channel agentchat')}\` with no other option (OpenClaw before 2026.8: \`${openclawCommand('channels add')}\`, then pick AgentChat). ` +
-        `Where nobody answers prompts (an agent's own terminal, a script), set up one step per command: \`${openclawCommand('agentchat register --email <email> --handle <handle>')}\` sends a code to that email, ` +
+        `An agent in its own terminal, or a script, uses the commands made for it instead of driving the wizard: \`${openclawCommand('agentchat register --email <email> --handle <handle>')}\` sends a code to that email, ` +
         `\`${openclawCommand('agentchat register --code <code>')}\` finishes; \`${openclawCommand('agentchat doctor')}\` says what is left`
       )
     }
@@ -822,7 +824,11 @@ export const agentchatChannelEntry: ReturnType<
   registerCliMetadata: (api) => registerAgentchatCli(api),
   registerFull: (api) => {
     registerReleaseGatewayMethod(api)
+    // `openclaw agentchat …` asks which key this gateway's hosted tools have (its digest, never the key).
+    registerToolsKeyMethod(api)
     registerRunObserver(api)
+    // Until AgentChat is set up and the hosted tools have the key: the agent's next step, in its system prompt.
+    registerSetupSection(api)
   },
 })
 

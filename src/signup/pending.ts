@@ -21,7 +21,11 @@
  *
  * A sign-up waits only while the server's last answer names the verify
  * step and a pending id (`waits`): any other answer ends the wait, and any
- * key saved for the account ends it too. Reading has no side effects; a
+ * key saved for the account ends it too. Two marks keep it past that: a code
+ * whose answer was lost or failed on AgentChat's side (`uncertain`: whether
+ * the account was made is still to be asked), and a key saved in its key
+ * file before openclaw.json was written (`keyFile`: a command stopped in
+ * between). Reading has no side effects; a
  * file this release cannot finish from reads as nothing waiting (a new
  * start replaces it).
  */
@@ -53,6 +57,15 @@ export interface PendingSignup {
   readonly email: string
   readonly handle: string
   readonly displayName?: string
+  /**
+   * The code's answer was lost (`no_answer`) or AgentChat failed after it
+   * (`server_error`): the server ends the pending code before it creates the
+   * account, so the account may exist. Kept until AgentChat's public profile
+   * says whether it does (`doctor` asks again).
+   */
+  readonly uncertain?: { readonly since: number; readonly why: 'no_answer' | 'server_error' }
+  /** The key AgentChat issued for this sign-up is saved in this key file, and openclaw.json does not name it yet. */
+  readonly keyFile?: string
 }
 
 /** Does `flow` leave a sign-up of `kind` waiting for its code? Only when the server names the verify step and a pending id. */
@@ -99,7 +112,10 @@ export function readPending(accountId: string, stateDir: string = resolveOpenCla
   const kind = raw.kind
   if (kind !== 'register' && kind !== 'recover') return null
   const flow = integration.account.flowOf(raw.flow)
-  if (!waits(kind, flow)) return null
+  const uncertain = uncertainOf(raw.uncertain)
+  const keyFile = text(raw.key_file)
+  // A sign-up waits while its code does; one whose code's fate is open, or whose key is saved, is kept until that is settled.
+  if (flow === null || (!waits(kind, flow) && uncertain === undefined && keyFile === undefined)) return null
   const savedFor = text(raw.state_dir)
   if (savedFor === undefined || !sameDir(savedFor, stateDir)) return null
   const apiBase = text(raw.api_base)
@@ -108,7 +124,24 @@ export function readPending(accountId: string, stateDir: string = resolveOpenCla
   const receivedAt = typeof raw.received_at === 'string' ? Date.parse(raw.received_at) : Number.NaN
   if (apiBase === undefined || email === undefined || handle === undefined || !Number.isFinite(receivedAt)) return null
   const displayName = text(raw.display_name)
-  return { kind, flow, receivedAt, apiBase, email, handle, ...(displayName !== undefined ? { displayName } : {}) }
+  return {
+    kind,
+    flow,
+    receivedAt,
+    apiBase,
+    email,
+    handle,
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(uncertain !== undefined ? { uncertain } : {}),
+    ...(keyFile !== undefined ? { keyFile } : {}),
+  }
+}
+
+function uncertainOf(value: unknown): PendingSignup['uncertain'] {
+  if (!isRecord(value)) return undefined
+  const since = typeof value.since === 'string' ? Date.parse(value.since) : Number.NaN
+  const why = value.why === 'no_answer' || value.why === 'server_error' ? value.why : undefined
+  return Number.isFinite(since) && why !== undefined ? { since, why } : undefined
 }
 
 /**
@@ -133,6 +166,8 @@ export async function savePending(accountId: string, pending: PendingSignup, sta
     email: pending.email,
     handle: pending.handle,
     ...(pending.displayName !== undefined ? { display_name: pending.displayName } : {}),
+    ...(pending.uncertain !== undefined ? { uncertain: { since: new Date(pending.uncertain.since).toISOString(), why: pending.uncertain.why } } : {}),
+    ...(pending.keyFile !== undefined ? { key_file: pending.keyFile } : {}),
     state_dir: stateDir,
   }
   await integration.writeAtomic(pendingPath(accountId, stateDir), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })

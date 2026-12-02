@@ -4,27 +4,29 @@
  * plugin's `openclaw agentchat` command.
  *
  * The CLI is its own process (not the gateway). The config is read as
- * OpenClaw loaded it for the command (`registerCli`'s `config`) and written
- * through OpenClaw's own transactional writer (`mutateConfigFile` from
+ * OpenClaw loaded it for the command (`registerCli`'s `config`). It is
+ * written through the running gateway when there is one (`config.patch`,
+ * so a first key reaches the hosted tools with no restart), else through
+ * OpenClaw's own transactional file writer (`mutateConfigFile` from
  * `openclaw/plugin-sdk/config-mutation`, on the file's source shape, so a
- * `${VAR}` reference is never materialised into `openclaw.json`). The
- * commands that change the sign-up state hold OpenClaw's file lock on the
- * account's sign-up file (`openclaw/plugin-sdk/file-lock`): a second one
- * running at the same time is told so, never interleaved. Both modules are
- * loaded only when a command runs.
+ * `${VAR}` reference is never materialised into `openclaw.json`); both are
+ * loaded only when a command runs. The commands that change the sign-up state hold
+ * the account's sign-up lock (`./lock.ts`): a second one running at the
+ * same time is told so, never interleaved. Whether the running gateway's
+ * hosted tools have the key is asked of the gateway (`../binding/tools-key.ts`).
  *
  * Every command prints its report, then `Next: …` (stdout when it did what
  * was asked, stderr otherwise) and sets the exit code: 0 done, 2 an input
  * to change, 1 anything else. Nothing here prints or logs a key.
  */
 
-import * as fs from 'node:fs'
-
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/channel-core'
 
 import { integrationStateDir } from '../integration/state.js'
 import { BUSY, doctor, login, recoverStart, registerStart, renderReport, submitCode, type Report, type SignupHost } from './commands.js'
-import { pendingPath } from './pending.js'
+import { LOCK_BUSY, withSignupLock } from './lock.js'
+import { createMergePatch } from './merge-patch.js'
+import { askGatewayToolsKey } from '../binding/tools-key.js'
 import { DOCTOR_COMMAND, RUN_AS_PRINTED, finishCommand } from './steps.js'
 
 /** The part of a Commander command these commands use (OpenClaw hands the plugin its own Commander). */
@@ -35,8 +37,55 @@ export interface CliCommand {
   action(fn: (...args: any[]) => void | Promise<void>): CliCommand
 }
 
-/** How long a lock left by a command that died is honoured before OpenClaw's lock reclaims it. */
-const LOCK_STALE_MS = 120_000
+/**
+ * Write the config through the running gateway: `config.patch` (OpenClaw's
+ * own route for `openclaw config set` / `mcp set` while a gateway owns the
+ * state dir: 2026.12.1 `src/cli/config-cli-owner-patch.ts:206`; the handler
+ * is `src/gateway/server-methods/config.ts:794`, `:773` in 2026.6.10). The
+ * gateway applies it with a fresh config read, which loads the state-dir
+ * `.env` first, so a hosted tools entry added this way resolves a first key
+ * at once. The patch is the RFC 7396 difference between the file as read
+ * and the change, against its hash. 'unreachable' when there is no gateway
+ * to take it (or it refused): the caller writes the file instead.
+ */
+async function writeThroughGateway(
+  mutation: typeof import('openclaw/plugin-sdk/config-mutation'),
+  mutate: (draft: OpenClawConfig) => void,
+): Promise<'written' | 'unreachable'> {
+  const { callGatewayFromCli } = await import('openclaw/plugin-sdk/gateway-runtime')
+  const call = (method: string, params: unknown) => callGatewayFromCli(method, { timeout: String(GATEWAY_WRITE_TIMEOUT_MS) }, params, { progress: false })
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    // The revision the gateway holds: its config.patch takes only a change made against it (as OpenClaw's own CLI does).
+    let owner: { hash?: unknown }
+    try {
+      owner = (await call('config.get', {})) as { hash?: unknown }
+    } catch {
+      return 'unreachable' // no gateway to take it
+    }
+    const { snapshot } = await mutation.readConfigFileSnapshotForWrite()
+    const previous = (snapshot.sourceConfig ?? {}) as OpenClawConfig
+    const draft = structuredClone(previous)
+    mutate(draft) // throws to write nothing (no change, another agent's account)
+    const patch = createMergePatch(previous, draft)
+    if (patch === undefined) return 'written'
+    try {
+      await call('config.patch', {
+        raw: JSON.stringify(patch),
+        ...(typeof owner.hash === 'string' && owner.hash ? { baseHash: owner.hash } : {}),
+        note: 'openclaw agentchat: the AgentChat account and its hosted tools',
+      })
+      return 'written'
+    } catch (err) {
+      // Changed between the two reads: once more against the new revision; anything else is the file's to take.
+      if (attempt === 0 && /changed since last load/i.test(err instanceof Error ? err.message : String(err))) continue
+      return 'unreachable'
+    }
+  }
+  return 'unreachable'
+}
+
+/** How long a command waits for the running gateway to take a config change. */
+const GATEWAY_WRITE_TIMEOUT_MS = 15_000
 
 /** The host the commands run with in OpenClaw's CLI. */
 export function cliHost(accountId: string, config: () => OpenClawConfig | undefined): SignupHost {
@@ -45,27 +94,24 @@ export function cliHost(accountId: string, config: () => OpenClawConfig | undefi
     config: {
       read: () => (config() ?? {}) as OpenClawConfig,
       async write(mutate) {
-        const { mutateConfigFile } = await import('openclaw/plugin-sdk/config-mutation')
-        const result = await mutateConfigFile({
+        const mutation = await import('openclaw/plugin-sdk/config-mutation')
+        if ((await writeThroughGateway(mutation, mutate)) === 'written') return 'gateway'
+        // No gateway took it: the file directly (the next gateway start reads .env and the config together).
+        await mutation.mutateConfigFile({
           base: 'source',
           afterWrite: { mode: 'auto' },
           mutate: (draft) => {
             mutate(draft)
           },
         })
-        return result.nextConfig
+        return 'file'
       },
     },
     async lock<T>(fn: () => Promise<T>): Promise<T | typeof BUSY> {
-      const { withFileLock } = await import('openclaw/plugin-sdk/file-lock')
-      fs.mkdirSync(integrationStateDir(accountId), { recursive: true, mode: 0o700 })
-      try {
-        return await withFileLock(pendingPath(accountId), { retries: { retries: 0, factor: 1, minTimeout: 1, maxTimeout: 1 }, stale: LOCK_STALE_MS }, fn)
-      } catch (err) {
-        if ((err as { code?: unknown } | null)?.code === 'file_lock_timeout') return BUSY
-        throw err
-      }
+      const result = await withSignupLock(integrationStateDir(accountId), fn)
+      return result === LOCK_BUSY ? BUSY : result
     },
+    gatewayToolsKey: askGatewayToolsKey,
   }
 }
 

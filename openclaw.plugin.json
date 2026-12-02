@@ -9,6 +9,11 @@
   "skills": [
     "./skills"
   ],
+  "activation": {
+    "onCapabilities": [
+      "hook"
+    ]
+  },
   "setup": {
     "providers": [
       {
