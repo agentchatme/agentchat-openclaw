@@ -7,6 +7,7 @@
 
 import fs from 'node:fs'
 import os from 'node:os'
+import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 
@@ -146,6 +147,40 @@ describe('the sign-up lock', () => {
     expect(fs.readdirSync(dir()).filter((name) => name.endsWith('.tmp'))).toEqual([])
     expect(acquireSignupLock(dir(), { pid: 424_243, alive: () => true })).toBe(LOCK_BUSY)
     expect(fs.readdirSync(dir()).filter((name) => name.endsWith('.tmp'))).toEqual([])
+    releaseSignupLock(dir(), token as string)
+  })
+
+  it('a hard link the filesystem refuses, whatever it calls it (EISDIR on FAT, exFAT or SMB): the exclusive create instead; a lock there still makes the next one busy', () => {
+    const realLink = fs.linkSync
+    ;(fs as { linkSync: typeof fs.linkSync }).linkSync = () => {
+      throw Object.assign(new Error('EISDIR: illegal operation on a directory, link'), { code: 'EISDIR' })
+    }
+    syncBuiltinESMExports()
+    try {
+      const token = acquireSignupLock(dir(), { pid: 515_151, alive: () => true })
+      expect(token).not.toBe(LOCK_BUSY)
+      expect(JSON.parse(fs.readFileSync(lockFile(), 'utf8')).token).toBe(token)
+      expect(acquireSignupLock(dir(), { alive: () => true })).toBe(LOCK_BUSY)
+      expect(fs.readdirSync(dir()).filter((name) => name.endsWith('.tmp'))).toEqual([])
+      releaseSignupLock(dir(), token as string)
+    } finally {
+      ;(fs as { linkSync: typeof fs.linkSync }).linkSync = realLink
+      syncBuiltinESMExports()
+    }
+  })
+
+  it('drafts a killed command left are removed once older than any command runs; a fresh one is not', () => {
+    fs.mkdirSync(dir(), { recursive: true })
+    const old = path.join(dir(), 'signup.lock.0123abcd.tmp')
+    const fresh = path.join(dir(), 'signup.lock.4567ef01.tmp')
+    fs.writeFileSync(old, '{}\n', { mode: 0o600 })
+    fs.writeFileSync(fresh, '{}\n', { mode: 0o600 })
+    const longAgo = (Date.now() - STALE_AFTER_MS - 60_000) / 1000
+    fs.utimesSync(old, longAgo, longAgo)
+    const token = acquireSignupLock(dir())
+    expect(token).not.toBe(LOCK_BUSY)
+    expect(fs.existsSync(old)).toBe(false)
+    expect(fs.existsSync(fresh)).toBe(true)
     releaseSignupLock(dir(), token as string)
   })
 

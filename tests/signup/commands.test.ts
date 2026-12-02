@@ -521,10 +521,18 @@ describe('register --code', () => {
 
   it('the first channel on a release that restarts its gateway for it (before 2026.9.5): the gateway restarts by itself once the turn ends — nothing to do but wait', async () => {
     // No `channels` section yet (OpenClaw as onboarded, no chat channel): the write creates it.
-    const fresh = () => ({ agents: { defaults: { workspace } }, channels: undefined }) as unknown as Record<string, unknown>
+    const fresh = (reloadMode?: string) =>
+      ({ agents: { defaults: { workspace } }, channels: undefined, ...(reloadMode ? { gateway: { reload: { mode: reloadMode } } } : {}) }) as unknown as Record<string, unknown>
+    const notLoadedReason = "it does not answer this plugin's question (its AgentChat plugin there is another release, or not fully loaded yet)"
     const cases: Array<[string, Record<string, unknown>, string]> = [
       ['2026.6.10', fresh(), selfRestartStep()],
       ['2026.9.4', fresh(), selfRestartStep()],
+      // The reload modes that restart for a config change (hybrid is the default; restart always): it does so by itself.
+      ['2026.6.10', fresh('hybrid'), selfRestartStep()],
+      ['2026.6.10', fresh('restart'), selfRestartStep()],
+      // `off` and `hot` never restart for a config change (2026.6.10 config-reload.ts:285-313): the person or agent restarts it.
+      ['2026.6.10', fresh('off'), restartStep({ openclawVersion: '2026.6.10', unsure: notLoadedReason })],
+      ['2026.6.10', fresh('hot'), restartStep({ openclawVersion: '2026.6.10', unsure: notLoadedReason })],
       // From 2026.9.5 a new channels section is taken up in place: if the tools still lack the key, it is the restart step.
       ['2026.9.5', fresh(), restartStep({ openclawVersion: '2026.9.5' })],
       ['2026.12.1', fresh(), restartStep({ openclawVersion: '2026.12.1' })],

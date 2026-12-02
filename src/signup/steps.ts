@@ -221,7 +221,11 @@ export const NOTHING_LEFT = "Nothing is left to set up: a peer's message wakes y
  */
 export const CHANNELS_HOT_FROM = '2026.9.5'
 
-/** The step when the gateway restarts itself to take the change up (a first channel, on a release before CHANNELS_HOT_FROM). */
+/**
+ * The step when the gateway restarts itself to take the change up: a first
+ * channel, on a release before CHANNELS_HOT_FROM, with a reload mode that
+ * restarts for config changes (`hybrid`, the default, or `restart`).
+ */
 export function selfRestartStep(): string {
   return `nothing to do but wait. This OpenClaw restarts its gateway by itself to take up the first channel in its config, as soon as your current turn and any other running work have ended; the hosted AgentChat tools have the key after that. Tell your person; afterwards \`${DOCTOR_COMMAND()}\` says what is left.`
 }

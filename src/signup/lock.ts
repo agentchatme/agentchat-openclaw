@@ -89,20 +89,41 @@ function staleToken(file: string, options: LockOptions): string | null | undefin
   return undefined
 }
 
-/** Hard links a filesystem refuses (some mounted volumes): the exclusive create instead, written at once. */
-const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'])
-
-/** Put the lock in place: EEXIST when another one is there. */
+/**
+ * Put the lock in place: EEXIST when another one is there. A hard link a
+ * filesystem refuses, whatever it calls it (EPERM, ENOTSUP, or EISDIR from
+ * libuv on FAT, exFAT or SMB), falls back to the exclusive create, written at
+ * once: the draft's write already showed the directory takes files.
+ */
 function placeLock(draft: string, file: string, body: string): void {
   try {
     fs.linkSync(draft, file)
   } catch (err) {
-    if (!NO_HARD_LINKS.has((err as NodeJS.ErrnoException)?.code ?? '')) throw err
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') throw err
     const fd = fs.openSync(file, 'wx', 0o600)
     try {
       fs.writeSync(fd, body)
     } finally {
       fs.closeSync(fd)
+    }
+  }
+}
+
+/** Drafts a killed command left (`signup.lock.<token>.tmp`), once older than any command runs. Never throws. */
+function removeStaleDrafts(dir: string, now: number): void {
+  let names: string[]
+  try {
+    names = fs.readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!name.startsWith(`${LOCK_FILE}.`) || !name.endsWith('.tmp')) continue
+    const file = path.join(dir, name)
+    try {
+      if (now - fs.statSync(file).mtimeMs > STALE_AFTER_MS) fs.unlinkSync(file)
+    } catch {
+      // gone already, or not ours to remove
     }
   }
 }
@@ -115,6 +136,7 @@ export function acquireSignupLock(dir: string, options: LockOptions = {}): strin
   const pid = options.pid ?? process.pid
   const token = randomBytes(8).toString('hex')
   const body = `${JSON.stringify({ pid, process_started_at: Math.round(Date.now() - process.uptime() * 1000), taken_at: now, token })}\n`
+  removeStaleDrafts(dir, now)
   // Written whole to a file of its own, then linked into place (a hard link fails when the lock exists, like O_EXCL):
   // the lock is never seen half-written, so an unreadable one is only ever a damaged one.
   const draft = path.join(dir, `${LOCK_FILE}.${token}.tmp`)

@@ -890,8 +890,18 @@ async function nextAfterPlacement(
   if (gateway.answered && gateway.key === keyDigest(apiKey)) return NOTHING_LEFT
   const openclawVersion = await host.openclawVersion?.()
   // A first channel on a release that restarts for it: the gateway does so by itself once its running turns and work end
-  // (it defers the restart while the turn that ran this command is still going).
-  if (awaitPickup && createsChannels && openclawVersion !== undefined && !openclawVersionAtLeast(openclawVersion, CHANNELS_HOT_FROM) && (gateway.answered || gateway.retry !== 'never')) {
+  // (it defers the restart while the turn that ran this command is still going) — unless its reload mode is `off` or `hot`,
+  // which never restart for a config change (2026.6.10 `src/gateway/config-reload.ts:285-313`).
+  const reloadMode = (cfg as { gateway?: { reload?: { mode?: unknown } } }).gateway?.reload?.mode
+  const restartsForChanges = reloadMode === undefined || reloadMode === 'hybrid' || reloadMode === 'restart'
+  if (
+    awaitPickup &&
+    createsChannels &&
+    restartsForChanges &&
+    openclawVersion !== undefined &&
+    !openclawVersionAtLeast(openclawVersion, CHANNELS_HOT_FROM) &&
+    (gateway.answered || gateway.retry !== 'never')
+  ) {
     return selfRestartStep()
   }
   return restartStep({ openclawVersion, ...(gateway.answered ? {} : { unsure: gateway.reason }) })
