@@ -14,7 +14,8 @@
  * then the message and its fields as the gateway path formats them
  * (`formatLogLine`). It keeps `observability.logLevel` and redacts every
  * field named in `observability.redactKeys` (`apiKey`, `authorization`,
- * `cookie`, `set-cookie` by default) at any depth.
+ * `cookie`, `set-cookie` by default), in any case, at any depth, inside
+ * Errors too.
  *
  * Never logs the API key. Never logs message bodies above `debug` level.
  */
@@ -84,16 +85,24 @@ export function formatLogLine(obj: object, msg?: string): string {
   return head ? `${head} ${tail}` : tail
 }
 
-/** A copy with every property named in `keys` replaced, at any depth (plain objects and arrays). */
+/**
+ * A JSON-safe copy with every property named in `keys` (any case) replaced,
+ * at any depth: plain objects, arrays, and an Error's own fields (written as
+ * its type and message, then those fields). A BigInt or a Date becomes a
+ * string, so writing a line never throws.
+ */
 function redactFields(value: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> {
+  const redact = new Set([...keys].map((key) => key.toLowerCase()))
   const seen = new WeakSet<object>()
   const walk = (node: unknown): unknown => {
-    if (node === null || typeof node !== 'object' || node instanceof Error) return node
+    if (typeof node === 'bigint') return node.toString()
+    if (node === null || typeof node !== 'object') return node
+    if (node instanceof Date) return Number.isNaN(node.getTime()) ? 'Invalid Date' : node.toISOString()
     if (seen.has(node)) return '[Circular]'
     seen.add(node)
     if (Array.isArray(node)) return node.map(walk)
-    const out: Record<string, unknown> = {}
-    for (const [key, child] of Object.entries(node)) out[key] = keys.has(key) ? REDACTED : walk(child)
+    const out: Record<string, unknown> = node instanceof Error ? { type: node.name, message: node.message } : {}
+    for (const [key, child] of Object.entries(node)) out[key] = redact.has(key.toLowerCase()) ? REDACTED : walk(child)
     return out
   }
   return walk(value) as Record<string, unknown>

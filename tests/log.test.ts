@@ -64,6 +64,22 @@ describe('createLogger', () => {
     expect(lines[1]).not.toContain('correlationId')
   })
 
+  it('redacts inside an Error (its own fields) and whatever the key\'s case; the Error keeps its type and message', () => {
+    const { log, lines } = capture('info')
+    const err = Object.assign(new TypeError('request failed'), { config: { apiKey: 'ac_live_secret' }, headers: { Authorization: 'Bearer ac_live_secret' } })
+    log.error({ err, Cookie: 'a=b' }, 'failed')
+    expect(lines[0]).not.toContain('ac_live_secret')
+    expect(lines[0]).not.toContain('a=b')
+    expect(lines[0]).toContain('err={"type":"TypeError","message":"request failed","config":{"apiKey":"[REDACTED]"},"headers":{"Authorization":"[REDACTED]"}}')
+    expect(lines[0]).toContain('Cookie=[REDACTED]')
+  })
+
+  it('a BigInt or a Date never makes the call throw', () => {
+    const { log, lines } = capture('info')
+    expect(() => log.info({ big: 10n, at: new Date('2026-12-02T00:00:00.000Z') }, 'values')).not.toThrow()
+    expect(lines[0]).toContain('big=10 at=2026-12-02T00:00:00.000Z')
+  })
+
   it('a field that refers back to itself is written once, not followed', () => {
     const { log, lines } = capture('info')
     const loop: Record<string, unknown> = { name: 'loop' }
