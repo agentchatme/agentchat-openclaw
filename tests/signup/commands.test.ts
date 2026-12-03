@@ -1051,12 +1051,15 @@ describe('doctor', () => {
     expect(before.lines).toContain('✓ account: AgentChat accepts the key (@ada-research)')
     expect(before.lines).toContain('✗ gateway: running, but its hosted tools have no AgentChat key (it read .env before this key was placed)')
     expect(before.next).toBe(restartStep())
+    // A restart is needed for the key here, so the key line keeps its restart clause.
+    expect(before.lines.find((line) => line.startsWith('✓ key: '))).toMatch(/needs a restart/)
     expect(before.exit).toBe(0)
     gateway = { answered: false, reason: 'no gateway answered' }
     const unsure = await doctor(h.host)
     expect(unsure.lines).toContain('– gateway: no answer (no gateway answered), so whether its hosted tools have this key cannot be told')
     expect(unsure.next).toBe(restartStep({ unsure: 'no gateway answered' }))
     expect(unsure.next).toMatch(/^Whether the running gateway's hosted AgentChat tools have the key cannot be told/)
+    expect(unsure.lines.find((line) => line.startsWith('✓ key: '))).toMatch(/needs a restart/)
     gateway = gatewayWith(KEY)
     const after = await doctor(h.host)
     expect(after.lines).toContain('✓ gateway: running, and its hosted tools have this key')
@@ -1074,7 +1077,8 @@ describe('doctor', () => {
     const stale = await doctor(h.host)
     expect(stale.lines).toContain("– gateway: running, but it does not know this plugin's question yet (an earlier release of the AgentChat plugin, or not loaded yet), so whether its hosted tools have this key cannot be told")
     expect(stale.next).toBe(restartStep({ openclawVersion: '2026.12.1', earlierRelease: true }))
-    expect(stale.next).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. On this OpenClaw the gateway may swap in a release installed while it runs once no agent turn holds the plugin, though not every time, so end your current turn now, without a restart, and run `openclaw agentchat doctor` in your next turn\. Only if it still says this then is one gateway restart left \(the gateway loads the installed release when it starts\)\. Then ask your person for it: /)
+    // Condition first: doctor keeps no memory, so the same words must serve the turn of the install and every turn after.
+    expect(stale.next).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. If you installed or updated the plugin in this same turn, end your turn now, without a restart, and run `openclaw agentchat doctor` in your next turn: on this OpenClaw the gateway may swap the installed release in once no agent turn holds the plugin, though not every time\. Otherwise one gateway restart is left: the gateway loads the installed release when it starts\. Ask your person for it: /)
     expect(stale.next).not.toMatch(/pairing/)
     // The key line drops its restart clause: the step says when a restart is left.
     const keyLine = stale.lines.find((line) => line.startsWith('✓ key: '))
@@ -1082,8 +1086,8 @@ describe('doctor', () => {
     expect(keyLine).not.toMatch(/needs a restart/)
     expect(stale.exit).toBe(0)
     // Where the swap was not seen, no claim about it: the next turn, then the restart.
-    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. End your current turn now, and run `openclaw agentchat doctor` in your next turn\./)
-    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).not.toMatch(/swapped/)
+    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. If you installed or updated the plugin in this same turn, end your turn now, without a restart, and run `openclaw agentchat doctor` in your next turn\. Otherwise one gateway restart is left: /)
+    expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).not.toMatch(/swap/)
     // Once the gateway swaps the release in, its tools answer with the key: nothing left.
     gateway = gatewayWith(KEY)
     expect((await doctor(h.host)).next).toBe(NOTHING_LEFT)

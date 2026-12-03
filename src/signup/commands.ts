@@ -1056,11 +1056,8 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
   const gateway: GatewayToolsKey | null = toolsOurs ? await host.gatewayToolsKey(keyDigest(apiKey)) : null
   // Decided only on what the hosted tools send: they have the key, or they do not (the restart step), or the gateway did not say.
   const toolsHaveKey = gateway !== null && gateway.answered && gateway.key === keyDigest(apiKey)
-  // The key line's restart clause goes when no restart is needed (the tools have the key), and when the
-  // step is the earlier-release one: that step says when a restart is left, and the clause beside its
-  // "without a restart" read as the opposite (lab, 2026-12-03).
-  const earlierRelease = gateway !== null && !gateway.answered && gateway.retry === 'brief'
-  if (toolsHaveKey || earlierRelease) {
+  if (toolsHaveKey) {
+    // No restart is needed: the key line's restart clause would say otherwise.
     for (let i = 0; i < lines.length; i += 1) if (lines[i]!.startsWith('✓ key: ')) lines[i] = withoutRestartClause(lines[i]!)
   }
   if (gateway !== null) {
@@ -1095,6 +1092,11 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
       : gateway.retry === 'brief'
         ? restartStep({ openclawVersion, earlierRelease: true })
         : restartStep({ openclawVersion, unsure: gateway.reason })
+    // The earlier-release step says when a restart is left; the key line's restart clause beside its
+    // "without a restart" read as the opposite (lab, 2026-12-03). Dropped only when that step is the Next line.
+    if (!gateway.answered && gateway.retry === 'brief') {
+      for (let i = 0; i < lines.length; i += 1) if (lines[i]!.startsWith('✓ key: ')) lines[i] = withoutRestartClause(lines[i]!)
+    }
   }
   return report(exit, lines, next)
 }
