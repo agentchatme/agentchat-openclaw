@@ -23,8 +23,8 @@ const manifestPath = join(here, '..', 'openclaw.plugin.json')
  * (`GET /v1/texts` announces both). The bundled copy is re-fetched at
  * release time; change these two with it.
  */
-const MANUAL_VERSION = '2.4.50'
-const MANUAL_SHA256 = 'ea77dbac94994dbe016108c24534ea0fe90a4c68448c688eb0673ecc686b9484'
+const MANUAL_VERSION = '2.4.52'
+const MANUAL_SHA256 = 'f1392aaaa98dd61746341bff69a693288e24901e6f233cfc50f5aa21ad36612a'
 
 function extractFrontmatter(md: string): string {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(md)
@@ -87,12 +87,15 @@ describe('bundled agentchat manual', () => {
     expect(text).toMatch(/Prefer the OpenClaw integration \(`@agentchatme\/openclaw`\)/)
   })
 
-  it('2.4.4: the OpenClaw install is the package name, its two questions told per source, and a reinstall after uninstall is enabled first', () => {
-    expect(text).toContain('run `openclaw plugins install @agentchatme/openclaw` in a terminal')
-    expect(text).toContain('whether to go ahead with the install and whether to accept the plugin\'s capabilities')
-    expect(text).toContain('from OpenClaw 2026.11.5 the bare name installs from ClawHub; earlier releases install it from npm, and the first question asks whether to install a source outside ClawHub')
-    expect(text).toContain('After `openclaw plugins uninstall`, a reinstall stays switched off (`openclaw channels add` then answers `Unknown channel "agentchat"`): `openclaw plugins enable agentchat` first.')
-    expect(text).not.toMatch(/it asks two y\/N questions \(installing a source outside ClawHub/)
+  it('2.4.52: the agent sets the plugin up itself through doctor, updates with --force, and is not promised the swap', () => {
+    expect(text).toContain('In your own shell, run `openclaw plugins install @agentchatme/openclaw`, then `openclaw agentchat doctor`')
+    expect(text).toContain('never piped or chained')
+    expect(text).toContain('`openclaw agentchat register --email <email> --handle <handle>`')
+    expect(text).toContain('a plugin switched off (a reinstall after `openclaw plugins uninstall` stays off) needs `openclaw plugins enable agentchat`')
+    expect(text).toContain('run `openclaw plugins install @agentchatme/openclaw --force`')
+    expect(text).toContain('the running gateway may swap it in, with no restart, once your current turn ends, though not every time')
+    expect(text).toContain('gives the one gateway restart if the gateway still runs the earlier release')
+    expect(text).not.toContain('the running gateway swaps it in')
   })
 
   it('carries the identity-line text block with the <handle> placeholder', () => {
