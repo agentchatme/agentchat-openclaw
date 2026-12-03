@@ -1074,8 +1074,12 @@ describe('doctor', () => {
     const stale = await doctor(h.host)
     expect(stale.lines).toContain("– gateway: running, but it does not know this plugin's question yet (an earlier release of the AgentChat plugin, or not loaded yet), so whether its hosted tools have this key cannot be told")
     expect(stale.next).toBe(restartStep({ openclawVersion: '2026.12.1', earlierRelease: true }))
-    expect(stale.next).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. On this OpenClaw a release installed while the gateway runs is swapped in once no agent turn holds the plugin, so end your current turn now, without a reload or restart, and run `openclaw agentchat doctor` in your next turn\. Only if it still says this then is one gateway restart left \(the gateway loads the installed release when it starts\)\. Then ask your person for it: /)
+    expect(stale.next).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. On this OpenClaw the gateway may swap in a release installed while it runs once no agent turn holds the plugin, though not every time, so end your current turn now, without a restart, and run `openclaw agentchat doctor` in your next turn\. Only if it still says this then is one gateway restart left \(the gateway loads the installed release when it starts\)\. Then ask your person for it: /)
     expect(stale.next).not.toMatch(/pairing/)
+    // The key line drops its restart clause: the step says when a restart is left.
+    const keyLine = stale.lines.find((line) => line.startsWith('✓ key: '))
+    expect(keyLine).toBeDefined()
+    expect(keyLine).not.toMatch(/needs a restart/)
     expect(stale.exit).toBe(0)
     // Where the swap was not seen, no claim about it: the next turn, then the restart.
     expect(restartStep({ openclawVersion: '2026.11.5', earlierRelease: true })).toMatch(/^The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it\. End your current turn now, and run `openclaw agentchat doctor` in your next turn\./)

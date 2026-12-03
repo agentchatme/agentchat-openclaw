@@ -146,7 +146,15 @@ export const TOOL_RESTART =
 
 /** The first release where the restart was seen to wait for the turn's end and take about a minute (lab, 2026-12-02). */
 export const RESTART_TIMING_SEEN_FROM = '2026.12.1'
-/** The first release where a plugin installed while the gateway runs was seen swapped in once no agent turn held it (lab, 2026-12-02). */
+/**
+ * The first release where a plugin installed while the gateway runs was seen
+ * swapped in by the gateway once no agent turn held it (lab, 2026-12-02). Not
+ * every time: OpenClaw retries a config reload it had to defer ("retrying
+ * automatically after admitted work and cleanup settle"), and the swap rides
+ * on that retry; the install's own failure only says to run `openclaw plugins
+ * reload` later. Lab 2026-12-03 (0.12.2 → 0.13.2 from the agent's turn): one
+ * run swapped, one did not in over five minutes and needed the restart.
+ */
 export const PLUGIN_SWAP_SEEN_FROM = '2026.12.1'
 
 export interface RestartStepOptions {
@@ -157,11 +165,11 @@ export interface RestartStepOptions {
   /**
    * The running gateway answered but does not know this plugin's question: it
    * still runs an earlier release of the plugin, or has not loaded it. First
-   * the next turn, then the restart: a release installed while the gateway
-   * runs is swapped in once no agent turn holds the plugin (2026.12.1, lab
-   * 2026-12-02: seven seconds after the turn that ran the install ended, no
-   * restart). `doctor` cannot tell the second time it says this, so the step
-   * carries the restart for then. Takes precedence over `unsure`.
+   * the next turn, then the restart: on 2026.12.1 the gateway may swap in a
+   * release installed while it runs once no agent turn holds the plugin
+   * (PLUGIN_SWAP_SEEN_FROM: seen, not every time). `doctor` cannot tell the
+   * second time it says this, so the step carries the restart for then: it
+   * converges either way. Takes precedence over `unsure`.
    */
   readonly earlierRelease?: boolean
   /** The host OpenClaw's version: the timing is said only where it was seen. */
@@ -174,7 +182,7 @@ export function restartStep(options: RestartStepOptions = {}): string {
   const restart = `\`${openclawCommand('gateway restart')}\``
   const seenSwap = openclawVersion !== undefined && openclawVersionAtLeast(openclawVersion, PLUGIN_SWAP_SEEN_FROM)
   const why = earlierRelease
-    ? `The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it. ${seenSwap ? 'On this OpenClaw a release installed while the gateway runs is swapped in once no agent turn holds the plugin, so end your current turn now, without a reload or restart' : 'End your current turn now'}, and run \`${DOCTOR_COMMAND()}\` in your next turn. Only if it still says this then is one gateway restart left (the gateway loads the installed release when it starts).`
+    ? `The running gateway does not know this plugin's question yet: it still runs an earlier release of the AgentChat plugin, or has not loaded it. ${seenSwap ? 'On this OpenClaw the gateway may swap in a release installed while it runs once no agent turn holds the plugin, though not every time, so end your current turn now, without a restart' : 'End your current turn now'}, and run \`${DOCTOR_COMMAND()}\` in your next turn. Only if it still says this then is one gateway restart left (the gateway loads the installed release when it starts).`
     : unsure === undefined
       ? "One gateway restart is left: the gateway's hosted AgentChat tools still have no key or the old one, and a variable the gateway already has is replaced only when it starts."
       : `Whether the running gateway's hosted AgentChat tools have the key cannot be told (${unsure}). If a gateway runs with this config, one restart is left: it reads the key when it starts.`
