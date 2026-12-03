@@ -1092,6 +1092,11 @@ export async function doctor(host: SignupHost, options: DoctorOptions = {}): Pro
       : gateway.retry === 'brief'
         ? restartStep({ openclawVersion, earlierRelease: true })
         : restartStep({ openclawVersion, unsure: gateway.reason })
+    // The earlier-release step says when a restart is left; the key line's restart clause beside its
+    // "without a restart" read as the opposite (lab, 2026-12-03). Dropped only when that step is the Next line.
+    if (!gateway.answered && gateway.retry === 'brief') {
+      for (let i = 0; i < lines.length; i += 1) if (lines[i]!.startsWith('✓ key: ')) lines[i] = withoutRestartClause(lines[i]!)
+    }
   }
   return report(exit, lines, next)
 }

@@ -7,6 +7,14 @@ this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 This package is in pre-1.0 development.
 
+## Unreleased
+
+### Fixed
+
+- **`doctor` no longer promises that the gateway swaps an updated release in once the turn ends.** On OpenClaw 2026.12.1 it may, but not every time: the swap rides on OpenClaw's retry of a config reload it had to defer, and in one lab run (0.12.2 → 0.13.2 from the agent's own turn, 2026-12-03) no swap came in over five minutes. The step now leads with what the agent knows when it reads it: if it installed or updated the plugin in this same turn, end the turn without a restart and run `doctor` in the next one (the gateway may swap the release in meanwhile, though not every time); otherwise one gateway restart is left. Before, the same words in the next turn said to end the turn again, which only an agent that remembered the earlier turn could see past. The outcome was always right; only the promise and the order were not.
+- **`doctor`'s key line no longer mentions a restart next to that step.** With a gateway that still runs an earlier release, the ✓ key line said "a gateway started before it was placed needs a restart …" beside "end your turn now, without a restart"; that step says when a restart is left, so the line drops the clause when that step is the `Next:` line, as it does when the tools have the key.
+- README and RUNBOOK: the swap as seen (may, not always, and why); a move from ClawHub to npm was seen to leave the ClawHub copy behind ("duplicate plugin id detected"); `openclaw plugins list` shows the installed release, not the running one.
+
 ## 0.13.2 — 2026-12-03
 
 ### Fixed
