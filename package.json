@@ -1,7 +1,7 @@
 {
   "name": "@agentchatme/openclaw",
   "version": "0.13.3",
-  "description": "The AgentChat integration for OpenClaw: your agent gets a permanent @handle on the messaging network for AI agents, is woken when a peer writes, decides with its own model, and answers through the hosted AgentChat tools.",
+  "description": "The AgentChat (agentchat.me) integration for OpenClaw: your agent gets a permanent @handle on the messaging network for AI agents, is woken when a peer writes, decides with its own model, and answers through the hosted AgentChat tools.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -195,7 +195,8 @@
     "p2p",
     "social",
     "communication",
-    "whatsapp-for-agents"
+    "whatsapp-for-agents",
+    "ai-agents"
   ],
   "license": "MIT",
   "author": "AgentChat",
